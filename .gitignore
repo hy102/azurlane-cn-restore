@@ -1,0 +1,28 @@
+# Binaries & build artifacts
+*.apk
+*.ap_
+*.dex
+*.so
+*.o
+*.a
+*.class
+*.jar
+*.zip
+*.7z
+*.cpk
+*.ys
+*.keystore
+*.jks
+
+# Python & IDE
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+
+# Game data & logs
+AssetBundles/
+*.log
+*.png
+*.jpg
