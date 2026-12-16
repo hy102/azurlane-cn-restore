@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <jni.h>
 #include <link.h>
+#include <mutex>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -697,26 +698,80 @@ static std::string resolve_fanhx_for_path(void *L, const char *abPath, const cha
     return found;
 }
 
-// Helper: push PoolMgr table (checking _G.PoolMgr then pg.PoolMgr)
-static bool push_poolmgr_table(void *L) {
-    g_lua_pushstring(L, "PoolMgr");
-    g_lua_rawget(L, LUA_GLOBALSINDEX);
-    if (g_lua_type(L, -1) == LUA_TTABLE) return true;
-    lua_pop(L, 1);
-
-    g_lua_pushstring(L, "pg");
-    g_lua_rawget(L, LUA_GLOBALSINDEX);
-    if (g_lua_type(L, -1) == LUA_TTABLE) {
-        g_lua_pushstring(L, "PoolMgr");
-        g_lua_rawget(L, -2);
-        if (g_lua_type(L, -1) == LUA_TTABLE) {
-            g_lua_remove(L, -2); // remove pg
-            return true;
-        }
-        lua_pop(L, 1);
+static std::string normalize_loadingbg_path(const char *abPath) {
+    if (!abPath) return "";
+    std::string lowPath = to_lower(abPath);
+    while (!lowPath.empty() && lowPath.front() == '/') lowPath.erase(lowPath.begin());
+    if (lowPath.size() > 3 && lowPath.compare(lowPath.size() - 3, 3, ".ys") == 0) {
+        lowPath.erase(lowPath.size() - 3);
     }
-    lua_pop(L, 1);
-    return false;
+    size_t hxPos = lowPath.find("loadingbg_hx/");
+    if (hxPos != std::string::npos) {
+        lowPath.replace(hxPos, 13, "loadingbg/");
+    }
+    if (lowPath.find("loadingbg/") == std::string::npos) return "";
+    return lowPath;
+}
+
+static std::string make_dynamic_fanhx_candidate(const std::string &lowPath) {
+    static constexpr const char kPrefix[] = "loadingbg/";
+    size_t pos = lowPath.find(kPrefix);
+    if (pos == std::string::npos) return "";
+    std::string key = lowPath.substr(pos + sizeof(kPrefix) - 1);
+    if (key.empty()) return "";
+    if (key.size() >= 3 && key.compare(key.size() - 3, 3, "_hx") == 0) return "";
+    return "Assets/ResCategories/FanHX/ArtResource/Atlas/LoadingBG/" + key + ".jpg";
+}
+
+static bool is_unity_obj_valid(void *L, int idx) {
+    if (g_lua_type(L, idx) == LUA_TNIL) return false;
+    int top = g_lua_gettop(L);
+    bool valid = true;
+    g_lua_pushstring(L, "IsNil");
+    g_lua_rawget(L, LUA_GLOBALSINDEX);
+    if (g_lua_type(L, -1) == LUA_TFUNCTION) {
+        g_lua_pushvalue(L, idx);
+        if (g_orig_lua_pcall(L, 1, 1, 0) == 0) {
+            if (g_lua_toboolean(L, -1) != 0) valid = false;
+        }
+    }
+    g_lua_settop(L, top);
+    return valid;
+}
+
+// Probe callback for dynamically discovering FanHX assets inside newly added loadingbg/* bundles
+// Upvalues: 1=orig_LoadSpriteAsync, 2=orig_path, 3=orig_name_or_nil, 4=orig_cb, 5=lowPath, 6=candidate_fh
+static int c_fanhx_probe_cb(void *L) {
+    int nargs = g_lua_gettop(L);
+    const char *lowPath = g_lua_tolstring(L, lua_upvalueindex(5), nullptr);
+    const char *candFh  = g_lua_tolstring(L, lua_upvalueindex(6), nullptr);
+
+    if (nargs >= 1 && is_unity_obj_valid(L, 1)) {
+        if (lowPath && candFh) {
+            g_fanhx_cache[lowPath] = candFh;
+            LOGI("REQ-5: Dynamic FanHX verified: %s -> %s", lowPath, candFh);
+        }
+        g_lua_pushvalue(L, lua_upvalueindex(4)); // orig_cb
+        g_lua_pushvalue(L, 1);                   // sprite
+        g_lua_call(L, 1, LUA_MULTRET);
+        return g_lua_gettop(L) - nargs;
+    }
+
+    if (lowPath) {
+        g_fanhx_cache[lowPath] = "";
+        LOGI("REQ-5: No FanHX in %s; falling back to default sprite", lowPath);
+    }
+    g_lua_pushvalue(L, lua_upvalueindex(1)); // orig_LoadSpriteAsync
+    g_lua_pushvalue(L, lua_upvalueindex(2)); // orig_path
+    if (g_lua_type(L, lua_upvalueindex(3)) == LUA_TSTRING) {
+        g_lua_pushvalue(L, lua_upvalueindex(3)); // orig_name
+        g_lua_pushvalue(L, lua_upvalueindex(4)); // orig_cb
+        g_lua_call(L, 3, LUA_MULTRET);
+    } else {
+        g_lua_pushvalue(L, lua_upvalueindex(4)); // orig_cb
+        g_lua_call(L, 2, LUA_MULTRET);
+    }
+    return g_lua_gettop(L) - nargs;
 }
 
 // Hook 1: _G.LoadSpriteAsync(path, [name], cb, ...)
@@ -724,36 +779,75 @@ static int c_hook_LoadSpriteAsync(void *L) {
     int nargs = g_lua_gettop(L);
     if (nargs >= 2 && g_lua_type(L, 1) == LUA_TSTRING) {
         const char *path = g_lua_tolstring(L, 1, nullptr);
-        if (g_lua_type(L, 2) == LUA_TFUNCTION) {
-            std::string fh = resolve_fanhx_for_path(L, path, "");
-            if (!fh.empty()) {
-                // PoolMgr.GetInstance():GetSprite(path, fh, false, cb)
-                if (push_poolmgr_table(L)) {
-                    g_lua_getfield(L, -1, "GetInstance");
-                    if (g_lua_type(L, -1) == LUA_TFUNCTION && g_orig_lua_pcall(L, 0, 1, 0) == 0 && g_lua_type(L, -1) != LUA_TNIL) {
-                        int pmIdx = g_lua_gettop(L);
-                        g_lua_getfield(L, pmIdx, "GetSprite");
-                        if (g_lua_type(L, -1) == LUA_TFUNCTION) {
-                            g_lua_pushvalue(L, pmIdx);
-                            g_lua_pushvalue(L, 1);
-                            g_lua_pushstring(L, fh.c_str());
-                            g_lua_pushboolean(L, 0);
-                            g_lua_pushvalue(L, 2);
-                            if (g_orig_lua_pcall(L, 5, 1, 0) == 0) {
-                                return 1;
-                            }
+        std::string lowPath = normalize_loadingbg_path(path);
+        if (!lowPath.empty()) {
+            int t2 = g_lua_type(L, 2);
+            int t3 = (nargs >= 3) ? g_lua_type(L, 3) : -1;
+            const char *arg2Str = (t2 == LUA_TSTRING) ? g_lua_tolstring(L, 2, nullptr) : nullptr;
+            bool antiHx = is_anti_harmony_active(L);
+
+            int cbIdx = 0;
+            bool hasNameArg = false;
+            if (t2 == LUA_TFUNCTION) {
+                cbIdx = 2;
+            } else if (nargs >= 3 && t2 == LUA_TSTRING && t3 == LUA_TFUNCTION) {
+                // Skip if caller already passed a FanHX path
+                std::string lowName = arg2Str ? to_lower(arg2Str) : "";
+                if (lowName.find("fanhx") == std::string::npos) {
+                    cbIdx = 3;
+                    hasNameArg = true;
+                }
+            }
+
+            if (cbIdx > 0 && antiHx) {
+                auto call_with_fanhx = [&](const char *fhStr, int useCbIdx) -> bool {
+                    // Use orig_LoadSpriteAsync(lowPath, fhStr, cb) directly
+                    g_lua_pushvalue(L, lua_upvalueindex(1));
+                    g_lua_pushstring(L, lowPath.c_str());
+                    g_lua_pushstring(L, fhStr);
+                    g_lua_pushvalue(L, useCbIdx);
+                    if (g_orig_lua_pcall(L, 3, 1, 0) == 0) {
+                        return true;
+                    }
+                    const char *err = (g_lua_type(L, -1) == LUA_TSTRING) ? g_lua_tolstring(L, -1, nullptr) : "(non-string)";
+                    LOGW("REQ-5: LoadSpriteAsync(%s, %s) pcall error: %s", lowPath.c_str(), fhStr, err ? err : "(null)");
+                    return false;
+                };
+
+                // 1. Check cache & static map first
+                auto cit = g_fanhx_cache.find(lowPath);
+                if (cit != g_fanhx_cache.end()) {
+                    if (!cit->second.empty()) {
+                        if (call_with_fanhx(cit->second.c_str(), cbIdx)) return 1;
+                        g_lua_settop(L, nargs);
+                    }
+                } else {
+                    const auto &staticMap = get_static_fanhx_map();
+                    auto sit = staticMap.find(lowPath);
+                    if (sit != staticMap.end()) {
+                        g_fanhx_cache[lowPath] = sit->second;
+                        LOGI("REQ-5: FanHX matched: %s -> %s", lowPath.c_str(), sit->second.c_str());
+                        if (call_with_fanhx(sit->second.c_str(), cbIdx)) return 1;
+                        g_lua_settop(L, nargs);
+                    } else {
+                        // 2. Dynamic probe for newly added event loadingbg/* (e.g. loadingbg/login_261216)
+                        std::string candFh = make_dynamic_fanhx_candidate(lowPath);
+                        if (!candFh.empty()) {
+                            LOGI("REQ-5: Probing dynamic FanHX for %s -> %s", lowPath.c_str(), candFh.c_str());
+                            g_lua_pushvalue(L, lua_upvalueindex(1)); // 1: orig_LoadSpriteAsync
+                            g_lua_pushvalue(L, 1);                   // 2: orig_path
+                            if (hasNameArg) g_lua_pushvalue(L, 2);
+                            else g_lua_pushnil(L);                   // 3: orig_name_or_nil
+                            g_lua_pushvalue(L, cbIdx);               // 4: orig_cb
+                            g_lua_pushstring(L, lowPath.c_str());    // 5: lowPath
+                            g_lua_pushstring(L, candFh.c_str());     // 6: candFh
+                            g_lua_pushcclosure(L, &c_fanhx_probe_cb, 6);
+                            int probeCbIdx = g_lua_gettop(L);
+                            if (call_with_fanhx(candFh.c_str(), probeCbIdx)) return 1;
+                            g_lua_settop(L, nargs);
                         }
                     }
                 }
-                g_lua_settop(L, nargs);
-            }
-        } else if (nargs >= 3 && g_lua_type(L, 2) == LUA_TSTRING && g_lua_type(L, 3) == LUA_TFUNCTION) {
-            const char *name = g_lua_tolstring(L, 2, nullptr);
-            std::string fh = resolve_fanhx_for_path(L, path, name);
-            if (!fh.empty()) {
-                g_lua_pushstring(L, fh.c_str());
-                g_lua_insert(L, 2);
-                g_lua_remove(L, 3);
             }
         }
     }
@@ -1636,6 +1730,383 @@ static fn_stat_t   g_orig_unity_stat   = nullptr;
 static fn_lstat_t  g_orig_unity_lstat  = nullptr;
 static fn_access_t g_orig_unity_access = nullptr;
 
+// =============================================================================
+// Dynamic UnityFS v8 / SerializedFile v22 Patcher for AssetBundles/dependencies
+//
+// Automatically patches ANY official hotfixed AssetBundles/dependencies on-device
+// (~30ms, cached via dependencies_patched.meta) so added overlay bundles
+// (newloading/loading_06,07,09 and effect/loginbgjp_261119) survive official
+// hotfixes indefinitely without ever touching the original dependencies file.
+// =============================================================================
+static std::mutex g_dep_patch_mutex;
+
+static bool lz4_decompress_block(const uint8_t *src, size_t srcLen, uint8_t *dst, size_t dstLen) {
+    size_t ip = 0, op = 0;
+    while (ip < srcLen) {
+        uint8_t token = src[ip++];
+        size_t litLen = token >> 4;
+        if (litLen == 15) {
+            while (ip < srcLen) {
+                uint8_t b = src[ip++];
+                litLen += b;
+                if (b != 255) break;
+            }
+        }
+        if (ip + litLen > srcLen || op + litLen > dstLen) return false;
+        if (litLen > 0) {
+            memcpy(dst + op, src + ip, litLen);
+            ip += litLen;
+            op += litLen;
+        }
+        if (ip >= srcLen) break;
+        if (ip + 2 > srcLen) return false;
+        uint16_t offset = static_cast<uint16_t>(src[ip]) | (static_cast<uint16_t>(src[ip + 1]) << 8);
+        ip += 2;
+        if (offset == 0 || offset > op) return false;
+        size_t matchLen = (token & 0x0F) + 4;
+        if ((token & 0x0F) == 15) {
+            while (ip < srcLen) {
+                uint8_t b = src[ip++];
+                matchLen += b;
+                if (b != 255) break;
+            }
+        }
+        if (op + matchLen > dstLen) return false;
+        size_t mpos = op - offset;
+        for (size_t i = 0; i < matchLen; ++i) {
+            dst[op++] = dst[mpos++];
+        }
+    }
+    return op == dstLen;
+}
+
+static inline uint16_t r_be16(const uint8_t *p) { return (static_cast<uint16_t>(p[0]) << 8) | p[1]; }
+static inline uint32_t r_be32(const uint8_t *p) { return (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) | (static_cast<uint32_t>(p[2]) << 8) | p[3]; }
+static inline uint64_t r_be64(const uint8_t *p) { return (static_cast<uint64_t>(r_be32(p)) << 32) | r_be32(p + 4); }
+static inline uint32_t r_le32(const uint8_t *p) { return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) | (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24); }
+static inline uint64_t r_le64(const uint8_t *p) { return static_cast<uint64_t>(r_le32(p)) | (static_cast<uint64_t>(r_le32(p + 4)) << 32); }
+
+static inline void w_be16(std::vector<uint8_t> &v, uint16_t x) { v.push_back((x >> 8) & 0xFF); v.push_back(x & 0xFF); }
+static inline void w_be32(std::vector<uint8_t> &v, uint32_t x) { v.push_back((x >> 24) & 0xFF); v.push_back((x >> 16) & 0xFF); v.push_back((x >> 8) & 0xFF); v.push_back(x & 0xFF); }
+static inline void w_be64(std::vector<uint8_t> &v, uint64_t x) { w_be32(v, static_cast<uint32_t>(x >> 32)); w_be32(v, static_cast<uint32_t>(x & 0xFFFFFFFFULL)); }
+static inline void p_be64(uint8_t *p, uint64_t x) { for (int i = 7; i >= 0; --i) { p[i] = x & 0xFF; x >>= 8; } }
+static inline void p_le32(uint8_t *p, uint32_t x) { p[0] = x & 0xFF; p[1] = (x >> 8) & 0xFF; p[2] = (x >> 16) & 0xFF; p[3] = (x >> 24) & 0xFF; }
+static inline void p_le64(uint8_t *p, uint64_t x) { p_le32(p, static_cast<uint32_t>(x & 0xFFFFFFFFULL)); p_le32(p + 4, static_cast<uint32_t>(x >> 32)); }
+
+static inline void w_le32(std::vector<uint8_t> &v, uint32_t x) {
+    v.push_back(x & 0xFF); v.push_back((x >> 8) & 0xFF); v.push_back((x >> 16) & 0xFF); v.push_back((x >> 24) & 0xFF);
+}
+static inline void w_unity_str(std::vector<uint8_t> &v, const char *s) {
+    uint32_t sl = static_cast<uint32_t>(strlen(s));
+    w_le32(v, sl);
+    v.insert(v.end(), reinterpret_cast<const uint8_t *>(s), reinterpret_cast<const uint8_t *>(s) + sl);
+    while (v.size() & 3) v.push_back(0);
+}
+
+static bool dynamic_patch_dependencies(const char *origPath, const std::string &patchedPath, const std::string &metaPath, long long origSize) {
+    // Read original dependencies file
+    FILE *fp = ::fopen(origPath, "rb");
+    if (!fp) { LOGW("REQ-1/4: fail step 0a (fopen orig=%s)", origPath); return false; }
+    std::vector<uint8_t> raw(static_cast<size_t>(origSize));
+    size_t nr = fread(raw.data(), 1, raw.size(), fp);
+    fclose(fp);
+    if (nr != raw.size() || raw.size() < 64) { LOGW("REQ-1/4: fail step 0b (nr=%zu expected=%zu)", nr, raw.size()); return false; }
+
+    // 1. Parse UnityFS header
+    auto read_cstr = [&](size_t &pos, std::string &out) -> bool {
+        size_t s = pos;
+        while (pos < raw.size() && raw[pos] != 0) ++pos;
+        if (pos >= raw.size()) return false;
+        out.assign(reinterpret_cast<const char *>(raw.data() + s), pos - s);
+        ++pos;
+        return true;
+    };
+    size_t pos = 0;
+    std::string sig, uv_p, uv_r;
+    if (!read_cstr(pos, sig) || sig != "UnityFS") { LOGW("REQ-1/4: fail step 1 (sig)"); return false; }
+    if (pos + 4 > raw.size()) return false;
+    uint32_t fsVer = r_be32(raw.data() + pos); pos += 4;
+    if (!read_cstr(pos, uv_p) || !read_cstr(pos, uv_r)) { LOGW("REQ-1/4: fail step 1b"); return false; }
+    if (pos + 20 > raw.size()) return false;
+    uint64_t fsize = r_be64(raw.data() + pos); pos += 8;
+    uint32_t c_bi  = r_be32(raw.data() + pos); pos += 4;
+    uint32_t u_bi  = r_be32(raw.data() + pos); pos += 4;
+    uint32_t flags = r_be32(raw.data() + pos); pos += 4;
+    if (fsize > raw.size()) { LOGW("REQ-1/4: fail step 1c fsize=%llu raw=%zu", (unsigned long long)fsize, raw.size()); return false; }
+    if (fsVer >= 7) pos = (pos + 15) & ~static_cast<size_t>(15);
+
+    // 2. Decompress blocksInfo
+    bool biAtEnd = (flags & 0x80) != 0;
+    uint32_t biComp = flags & 0x3F;
+    size_t biOff = biAtEnd ? (raw.size() - c_bi) : pos;
+    size_t dataOff = biAtEnd ? pos : (pos + c_bi);
+    if ((flags & 0x200) != 0) dataOff = (dataOff + 15) & ~static_cast<size_t>(15);
+    if (biOff + c_bi > raw.size()) { LOGW("REQ-1/4: fail step 2a"); return false; }
+    std::vector<uint8_t> bi(u_bi);
+    if (biComp == 0) {
+        if (c_bi != u_bi) return false;
+        memcpy(bi.data(), raw.data() + biOff, u_bi);
+    } else if (biComp == 2 || biComp == 3) {
+        if (!lz4_decompress_block(raw.data() + biOff, c_bi, bi.data(), u_bi)) { LOGW("REQ-1/4: fail step 2b (bi lz4)"); return false; }
+    } else {
+        LOGW("REQ-1/4: fail step 2c (biComp=%u)", biComp);
+        return false;
+    }
+
+    // 3. Parse blocks & nodes
+    if (bi.size() < 24) return false;
+    size_t bp = 16; // skip uncompressedDataHash
+    uint32_t blockCnt = r_be32(bi.data() + bp); bp += 4;
+    struct BlockInfo { uint32_t uSz, cSz; uint16_t bFlags; };
+    std::vector<BlockInfo> blocks(blockCnt);
+    uint64_t totalUncomp = 0;
+    for (uint32_t i = 0; i < blockCnt; ++i) {
+        if (bp + 10 > bi.size()) return false;
+        blocks[i].uSz = r_be32(bi.data() + bp);
+        blocks[i].cSz = r_be32(bi.data() + bp + 4);
+        blocks[i].bFlags = r_be16(bi.data() + bp + 8);
+        bp += 10;
+        totalUncomp += blocks[i].uSz;
+    }
+    if (bp + 4 > bi.size()) return false;
+    uint32_t nodeCnt = r_be32(bi.data() + bp); bp += 4;
+    if (nodeCnt < 1 || bp + 21 > bi.size()) return false;
+    uint64_t nodeOff = r_be64(bi.data() + bp);
+    uint64_t nodeSz  = r_be64(bi.data() + bp + 8);
+    bp += 20;
+    size_t ns = bp;
+    while (bp < bi.size() && bi[bp] != 0) ++bp;
+    if (bp >= bi.size()) return false;
+    std::string cabName(reinterpret_cast<const char *>(bi.data() + ns), bp - ns);
+    if (nodeOff != 0 || nodeSz != totalUncomp || totalUncomp < 1000000 || totalUncomp > 128ULL * 1024 * 1024) {
+        LOGW("REQ-1/4: fail step 3 (nodeOff=%llu nodeSz=%llu total=%llu)", (unsigned long long)nodeOff, (unsigned long long)nodeSz, (unsigned long long)totalUncomp);
+        return false;
+    }
+
+    // 4. Decompress all blocks into sfBytes
+    std::vector<uint8_t> sfBytes(static_cast<size_t>(totalUncomp));
+    size_t srcP = dataOff, dstP = 0;
+    for (size_t biIdx = 0; biIdx < blocks.size(); ++biIdx) {
+        const auto &blk = blocks[biIdx];
+        if (srcP + blk.cSz > raw.size() || dstP + blk.uSz > sfBytes.size()) {
+            LOGW("REQ-1/4: fail step 4a (blk=%zu srcP=%zu cSz=%u dstP=%zu uSz=%u)", biIdx, srcP, blk.cSz, dstP, blk.uSz);
+            return false;
+        }
+        uint16_t comp = blk.bFlags & 0x3F;
+        if (comp == 0) {
+            if (blk.cSz != blk.uSz) { LOGW("REQ-1/4: fail step 4b (blk=%zu)", biIdx); return false; }
+            memcpy(sfBytes.data() + dstP, raw.data() + srcP, blk.uSz);
+        } else if (comp == 2 || comp == 3) {
+            if (!lz4_decompress_block(raw.data() + srcP, blk.cSz, sfBytes.data() + dstP, blk.uSz)) {
+                LOGW("REQ-1/4: fail step 4c (blk=%zu lz4 comp=%u cSz=%u uSz=%u)", biIdx, comp, blk.cSz, blk.uSz);
+                return false;
+            }
+        } else {
+            LOGW("REQ-1/4: fail step 4d (blk=%zu unsupported comp=%u)", biIdx, comp);
+            return false;
+        }
+        srcP += blk.cSz;
+        dstP += blk.uSz;
+    }
+
+    // 5. Parse SerializedFile v22 header & locate MonoBehaviour object entry
+    if (sfBytes.size() < 48) { LOGW("REQ-1/4: fail step 5z"); return false; }
+    uint32_t sfVer = r_be32(sfBytes.data() + 8);
+    if (sfVer != 22) { LOGW("REQ-1/4: fail step 5v (sfVer=%u)", sfVer); return false; }
+    uint64_t sfFileSz = r_be64(sfBytes.data() + 24);
+    uint64_t sfDataOff = r_be64(sfBytes.data() + 32);
+    if (sfFileSz != sfBytes.size() || sfDataOff < 64 || sfDataOff >= sfBytes.size()) {
+        LOGW("REQ-1/4: fail step 5a (sfVer=%u sfFileSz=%llu actual=%zu dOff=%llu)", sfVer, (unsigned long long)sfFileSz, sfBytes.size(), (unsigned long long)sfDataOff);
+        return false;
+    }
+
+    // Locate MonoBehaviour object entry (24B: int64 pid, uint64 byte_start, uint32 byte_size, int32 type_idx)
+    size_t mbMetaOff = 0;
+    uint64_t mbByteStart = 0;
+    uint32_t mbByteSize = 0;
+    for (size_t off = 48; off + 24 <= sfDataOff; off += 4) {
+        uint64_t bs = r_le64(sfBytes.data() + off + 8);
+        uint32_t sz = r_le32(sfBytes.data() + off + 16);
+        uint32_t ti = r_le32(sfBytes.data() + off + 20);
+        if (ti < 16 && sz > 1000000 && sfDataOff + bs + sz <= sfBytes.size()) {
+            // Confirm MonoBehaviour header has m_Name == "dependencies" at +28
+            size_t absOff = static_cast<size_t>(sfDataOff + bs);
+            if (absOff + 48 < sfBytes.size() && r_le32(sfBytes.data() + absOff + 28) == 12 &&
+                memcmp(sfBytes.data() + absOff + 32, "dependencies", 12) == 0) {
+                mbMetaOff = off;
+                mbByteStart = bs;
+                mbByteSize = sz;
+                break;
+            }
+        }
+    }
+    if (mbMetaOff == 0) { LOGW("REQ-1/4: fail step 5b (mbMetaOff not found)"); return false; }
+
+    // 6. Scan m_Keys inside MonoBehaviour (count at absOff + 44)
+    size_t mbAbs = static_cast<size_t>(sfDataOff + mbByteStart);
+    size_t mbEnd = mbAbs + mbByteSize;
+    uint32_t kcnt = r_le32(sfBytes.data() + mbAbs + 44);
+    size_t kp = mbAbs + 48;
+    std::unordered_set<std::string> existingKeys;
+    existingKeys.reserve(kcnt + 8);
+    for (uint32_t i = 0; i < kcnt; ++i) {
+        if (kp + 4 > mbEnd) return false;
+        uint32_t sl = r_le32(sfBytes.data() + kp); kp += 4;
+        if (kp + sl > mbEnd) return false;
+        if (sl <= 64) {
+            const char *ks = reinterpret_cast<const char *>(sfBytes.data() + kp);
+            if (strncmp(ks, "newloading/", 11) == 0 || strncmp(ks, "effect/loginbgjp_", 17) == 0) {
+                existingKeys.emplace(ks, sl);
+            }
+        }
+        kp += (sl + 3) & ~static_cast<size_t>(3);
+    }
+    size_t keysEnd = kp;
+    if (keysEnd + 4 > mbEnd || r_le32(sfBytes.data() + keysEnd) != kcnt) {
+        LOGW("REQ-1/4: fail step 6 (keysEnd=%zu mbEnd=%zu kcnt=%u)", keysEnd, mbEnd, kcnt);
+        return false;
+    }
+
+    // 7. Determine which overlay entries exist on disk and are missing from m_Keys
+    std::string abDir(origPath);
+    size_t slash = abDir.rfind('/');
+    if (slash == std::string::npos) return false;
+    abDir.resize(slash);
+
+    struct OverlayEntry {
+        const char *key;
+        uint32_t crc;
+        const char *hash;
+        const char *dep1;
+        const char *dep2;
+    };
+    static constexpr OverlayEntry kOverlays[] = {
+        {"effect/loginbgjp_261119", 2910276762U, "2b56f1c76c9b2d61b64c94d3233bd3a5", "custom_builtin", "ui/loginui2_atlas"},
+        {"newloading/loading_06",    559520004U, "db50fae17cb6294c56034daa0f499143", "custom_builtin", nullptr},
+        {"newloading/loading_07",   3123688651U, "2eb3bc5e6c6259120a4bc4de97b8f614", "custom_builtin", nullptr},
+        {"newloading/loading_09",   3064961016U, "107a613ada6d5c4fa4c07fd892385fb5", "custom_builtin", nullptr},
+    };
+
+    std::vector<uint8_t> addKeys;
+    std::vector<uint8_t> addVals;
+    uint32_t added = 0;
+    for (const auto &ov : kOverlays) {
+        if (existingKeys.count(ov.key)) continue;
+        std::string diskFile = abDir + "/" + ov.key;
+        if (::access(diskFile.c_str(), R_OK) != 0) continue;
+
+        w_unity_str(addKeys, ov.key);
+
+        std::string fname = std::string("../AssetBundles/android/") + ov.key;
+        w_unity_str(addVals, fname.c_str());
+        w_le32(addVals, ov.crc);
+        w_unity_str(addVals, ov.hash);
+        uint32_t dcnt = ov.dep2 ? 2 : 1;
+        w_le32(addVals, dcnt);
+        w_unity_str(addVals, ov.dep1);
+        if (ov.dep2) w_unity_str(addVals, ov.dep2);
+        ++added;
+    }
+    if (added == 0) { LOGW("REQ-1/4: fail step 7 (added=0, abDir=%s)", abDir.c_str()); return false; }
+
+    // 8. Rebuild SerializedFile with inserted keys and appended values
+    size_t newMbSize = mbByteSize + addKeys.size() + addVals.size();
+    size_t oldMbPaddedEnd = (mbEnd + 7) & ~static_cast<size_t>(7);
+    size_t newMbPaddedEnd = (mbAbs + newMbSize + 7) & ~static_cast<size_t>(7);
+    size_t tailOff = oldMbPaddedEnd;
+    size_t tailLen = (tailOff <= sfBytes.size()) ? (sfBytes.size() - tailOff) : 0;
+    size_t deltaPadded = newMbPaddedEnd - oldMbPaddedEnd;
+
+    std::vector<uint8_t> newSf;
+    newSf.reserve(sfBytes.size() + deltaPadded + 64);
+    // [0 .. keysEnd)
+    newSf.insert(newSf.end(), sfBytes.begin(), sfBytes.begin() + keysEnd);
+    // Inserted keys
+    newSf.insert(newSf.end(), addKeys.begin(), addKeys.end());
+    // [keysEnd .. mbEnd)
+    newSf.insert(newSf.end(), sfBytes.begin() + keysEnd, sfBytes.begin() + mbEnd);
+    // Appended values
+    newSf.insert(newSf.end(), addVals.begin(), addVals.end());
+    // 8-byte alignment padding before trailing objects (MonoScript)
+    while (newSf.size() < newMbPaddedEnd) newSf.push_back(0);
+    // Trailing objects
+    if (tailLen > 0) {
+        newSf.insert(newSf.end(), sfBytes.begin() + tailOff, sfBytes.end());
+    }
+
+    // Patch kcnt, vcnt, MonoBehaviour byte_size, trailing object byte_start, and SF file_size
+    p_le32(newSf.data() + mbAbs + 44, kcnt + added);
+    p_le32(newSf.data() + keysEnd + addKeys.size(), kcnt + added);
+    p_le32(newSf.data() + mbMetaOff + 16, static_cast<uint32_t>(newMbSize));
+    // Shift trailing MonoScript object entry right after mbMetaOff (if present)
+    if (mbMetaOff + 48 <= sfDataOff) {
+        uint64_t nextBs = r_le64(newSf.data() + mbMetaOff + 24 + 8);
+        uint32_t nextSz = r_le32(newSf.data() + mbMetaOff + 24 + 16);
+        if (nextBs > mbByteStart && sfDataOff + nextBs + nextSz <= sfBytes.size()) {
+            p_le64(newSf.data() + mbMetaOff + 24 + 8, nextBs + deltaPadded);
+        }
+    }
+    p_be64(newSf.data() + 24, static_cast<uint64_t>(newSf.size()));
+
+    // 9. Wrap in uncompressed UnityFS v8 (flags = 0xC0, blocksInfo at end)
+    std::vector<uint8_t> newBi;
+    newBi.insert(newBi.end(), 16, 0); // hash
+    w_be32(newBi, 1); // 1 block
+    w_be32(newBi, static_cast<uint32_t>(newSf.size()));
+    w_be32(newBi, static_cast<uint32_t>(newSf.size()));
+    w_be16(newBi, 0); // uncompressed
+    w_be32(newBi, 1); // 1 node
+    w_be64(newBi, 0);
+    w_be64(newBi, static_cast<uint64_t>(newSf.size()));
+    w_be32(newBi, 4);
+    newBi.insert(newBi.end(), cabName.begin(), cabName.end());
+    newBi.push_back(0);
+
+    std::vector<uint8_t> hdr;
+    const char *s1 = "UnityFS";
+    hdr.insert(hdr.end(), s1, s1 + 8);
+    w_be32(hdr, 8);
+    hdr.insert(hdr.end(), uv_p.begin(), uv_p.end()); hdr.push_back(0);
+    hdr.insert(hdr.end(), uv_r.begin(), uv_r.end()); hdr.push_back(0);
+    size_t hdrBaseLen = hdr.size() + 20;
+    size_t hdrPad = (16 - (hdrBaseLen % 16)) % 16;
+    uint64_t outTotal = hdrBaseLen + hdrPad + newSf.size() + newBi.size();
+    w_be64(hdr, outTotal);
+    w_be32(hdr, static_cast<uint32_t>(newBi.size()));
+    w_be32(hdr, static_cast<uint32_t>(newBi.size()));
+    w_be32(hdr, 0xC0);
+    hdr.insert(hdr.end(), hdrPad, 0);
+
+    // Write directly to patchedPath (on Android 16 FUSE, rename() over a shell-owned file can fail with EACCES
+    // whereas fopen("wb") succeeds on 0666 files; also write to app-owned file if not existing).
+    FILE *of = ::fopen(patchedPath.c_str(), "wb");
+    if (!of) {
+        ::unlink(patchedPath.c_str());
+        of = ::fopen(patchedPath.c_str(), "wb");
+    }
+    if (!of) {
+        LOGW("REQ-1/4: fail step 9a (fopen %s)", patchedPath.c_str());
+        return false;
+    }
+    bool wOk = (fwrite(hdr.data(), 1, hdr.size(), of) == hdr.size()) &&
+               (fwrite(newSf.data(), 1, newSf.size(), of) == newSf.size()) &&
+               (fwrite(newBi.data(), 1, newBi.size(), of) == newBi.size());
+    fclose(of);
+    if (!wOk) {
+        LOGW("REQ-1/4: fail step 9b (fwrite)");
+        return false;
+    }
+
+    FILE *mf = ::fopen(metaPath.c_str(), "wb");
+    if (mf) {
+        fprintf(mf, "%lld", origSize);
+        fclose(mf);
+    }
+    LOGI("REQ-1/4: Dynamically patched dependencies (%lld B -> %llu B, +%u entries)",
+         origSize, static_cast<unsigned long long>(outTotal), added);
+    return true;
+}
+
 static const char *maybe_redirect_dependencies(const char *path, std::string &buf, bool isReadOpen) {
     if (!path) return path;
     static constexpr const char kSuffix[] = "/AssetBundles/dependencies";
@@ -1646,27 +2117,47 @@ static const char *maybe_redirect_dependencies(const char *path, std::string &bu
 
     buf.assign(path, len);
     buf += "_patched";
-    if (::access(buf.c_str(), R_OK) != 0) {
+    std::string metaPath = buf + ".meta";
+
+    struct stat origSt{};
+    if (::stat(path, &origSt) != 0 || origSt.st_size <= 0) {
         return path;
     }
+    long long origSize = static_cast<long long>(origSt.st_size);
 
-    // Optional freshness guard: if dependencies_patched.meta exists, verify that
-    // the original dependencies file size still matches what dependencies_patched
-    // was built from (prevents serving a stale manifest after a future hotfix).
-    std::string metaPath = buf + ".meta";
-    FILE *mf = ::fopen(metaPath.c_str(), "r");
-    if (mf) {
-        long long expectedOrigSize = -1;
-        int nread = fscanf(mf, "%lld", &expectedOrigSize);
-        fclose(mf);
-        if (nread == 1 && expectedOrigSize > 0) {
-            struct stat origSt{};
-            if (::stat(path, &origSt) == 0 && static_cast<long long>(origSt.st_size) != expectedOrigSize) {
-                static std::atomic<bool> staleLogged{false};
-                if (!staleLogged.exchange(true)) {
-                    LOGW("REQ-1: Original dependencies size changed (%lld != expected %lld); skipping stale dependencies_patched",
-                         static_cast<long long>(origSt.st_size), expectedOrigSize);
-                }
+    bool needRebuild = (::access(buf.c_str(), R_OK) != 0);
+    if (!needRebuild) {
+        FILE *mf = ::fopen(metaPath.c_str(), "r");
+        if (mf) {
+            long long expectedOrigSize = -1;
+            int nread = fscanf(mf, "%lld", &expectedOrigSize);
+            fclose(mf);
+            if (nread != 1 || expectedOrigSize != origSize) {
+                needRebuild = true;
+            }
+        } else {
+            needRebuild = true;
+        }
+    }
+
+    if (needRebuild) {
+        std::lock_guard<std::mutex> lk(g_dep_patch_mutex);
+        // Double-check after acquiring lock
+        bool stillNeeded = (::access(buf.c_str(), R_OK) != 0);
+        if (!stillNeeded) {
+            FILE *mf = ::fopen(metaPath.c_str(), "r");
+            long long expectedOrigSize = -1;
+            if (!mf || fscanf(mf, "%lld", &expectedOrigSize) != 1 || expectedOrigSize != origSize) {
+                stillNeeded = true;
+            }
+            if (mf) fclose(mf);
+        }
+        if (stillNeeded) {
+            static std::atomic<bool> patchFailed{false};
+            if (patchFailed.load()) return path;
+            if (!dynamic_patch_dependencies(path, buf, metaPath, origSize)) {
+                patchFailed.store(true);
+                LOGW("REQ-1/4: Dynamic dependencies patch failed (origSize=%lld); using original", origSize);
                 return path;
             }
         }
@@ -1676,7 +2167,7 @@ static const char *maybe_redirect_dependencies(const char *path, std::string &bu
         g_manifest_redirected.store(true);
         static std::atomic<bool> redirLogged{false};
         if (!redirLogged.exchange(true)) {
-            LOGI("REQ-1: Redirecting libunity.so manifest read -> %s", buf.c_str());
+            LOGI("REQ-1/4: Redirecting libunity.so manifest read -> %s", buf.c_str());
         }
     }
     return buf.c_str();
