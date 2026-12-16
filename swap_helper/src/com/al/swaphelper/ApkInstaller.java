@@ -30,10 +30,12 @@ public final class ApkInstaller {
      */
     public static void installApkFile(Context ctx, PrivShell shell, File apkFile, InstallCallback cb) {
         try {
-            // Fast path: Shizuku/Root silent overwrite install (preserves data automatically when signature matches!)
+            // Fast path: Shizuku/Root silent overwrite install via stdin streaming (-S <size> < file)
+            // Avoids Android 14-16 SELinux denial when system_server tries to read /sdcard FUSE directly
             if (shell != null && shell.hasPrivShell()) {
-                if (cb != null) cb.onLog("检测到特权通道，正在通过 pm install -r 直接安装 " + apkFile.getName() + " ...");
-                String out = shell.runPrivCmd("pm install -r " + IoUtils.shQuote(apkFile.getAbsolutePath()), 180).trim();
+                if (cb != null) cb.onLog("检测到特权通道，正在通过 pm install -r 流式安装 " + apkFile.getName() + " ...");
+                String cmd = "pm install -r -S " + apkFile.length() + " < " + IoUtils.shQuote(apkFile.getAbsolutePath());
+                String out = shell.runPrivCmd(cmd, 180).trim();
                 if (out.contains("Success")) {
                     if (cb != null) cb.onDone(true, "pm install -r 安装成功！");
                     return;

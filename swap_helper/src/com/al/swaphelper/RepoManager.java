@@ -19,7 +19,10 @@ public final class RepoManager {
     public static final String INDEX_URL =
             "https://raw.githubusercontent.com/hy102/azurlane-cn-restore/main/releases/index.json";
     public static final String JMBQ_340_URL =
-            "https://raw.githubusercontent.com/JMBQ01/azurlan/main/AL_Mod_Maker/MOD_MENU_3.4.0.zip";
+            "https://github.com/JMBQ01/azurlan/releases/download/3.4.0/MOD_MENU_3.4.0.zip";
+    public static final String JMBQ_340_SHA256 =
+            "918fc6871af98b71bc0b9bd30cdd100ca6402fd979416540ffcfa2a71ce12fb7";
+    public static final long JMBQ_340_SIZE = 2158534L;
 
     public static final String[] BUILTIN_MIRRORS = new String[]{
             "https://ghfast.top/",
@@ -193,20 +196,8 @@ public final class RepoManager {
     }
 
     public File ensureJmbq340Downloaded(ProgressListener cb) throws Exception {
-        File dir = new File(getPacksRootDir(), "jmbq_upstream");
-        if (!dir.exists()) dir.mkdirs();
-        File target = new File(dir, "MOD_MENU_3.4.0.zip");
-        if (target.exists() && target.length() > 5_000_000L) {
-            if (cb != null) cb.onProgress(target.length(), target.length(), "命中本地 JMBQ 3.4.0 缓存");
-            return target;
-        }
-        File part = new File(dir, "MOD_MENU_3.4.0.zip.part");
-        downloadWithMirrors(JMBQ_340_URL, part, 0, cb);
-        if (target.exists()) target.delete();
-        if (!part.renameTo(target)) {
-            throw new Exception("保存 JMBQ 缓存失败");
-        }
-        return target;
+        AssetMeta meta = new AssetMeta(JMBQ_340_URL, JMBQ_340_SIZE, JMBQ_340_SHA256);
+        return ensureAssetDownloaded("jmbq_upstream", "MOD_MENU_3.4.0.zip", meta, cb);
     }
 
     private void downloadWithMirrors(String rawUrl, File partFile, long expectedSize, ProgressListener cb) throws Exception {
