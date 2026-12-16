@@ -33,7 +33,7 @@
 
 - **功能还原版构建脚本与源码**：包含上述全部还原/修复功能（`REQ-1`～`REQ-7`），以及从 JMBQ 拆出的签名兼容层（`PmsHook`），无悬浮窗与任何修改器功能。
 - **差异文件包说明与生成工具**：用于覆盖最小化资源差异，免去每次重下完整游戏数据。
-- **免重下换包助手（Swap Helper）**：轻量化 Android 辅助应用（已内置最新差异文件包，支持选择自定义差异文件夹与自选 APK 完成覆盖安装），可在 [Releases](https://github.com/hy102/azurlane-cn-restore/releases/latest) 直接下载 `碧蓝航线_免重下换包助手.apk`。
+- **免重下换包助手（Swap Helper v2.0.0）**：轻量化 Android 辅助应用（支持按仓库 Release 选择/更新差异包与功能还原补丁载荷、内置镜像加速、支持读取本机已装官方/修改版 `base.apk` 或手动选 APK 进行本地流式重打包与签名，并保留离线内置差异包兜底），可在 [Releases](https://github.com/hy102/azurlane-cn-restore/releases/latest) 直接下载 `AzurLane_CN_SwapHelper_v2.0.0.apk`。
 
 ---
 

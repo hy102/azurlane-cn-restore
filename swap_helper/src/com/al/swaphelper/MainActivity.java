@@ -2,47 +2,40 @@ package com.al.swaphelper;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.ApplicationInfo;
-import android.content.pm.PackageInfo;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
-import android.util.TypedValue;
+import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
-import java.lang.reflect.Method;
-import java.text.SimpleDateFormat;
 import java.util.ArrayList;
-import java.util.Date;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -50,77 +43,110 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "1.2.0";
-    private static final String TARGET_PKG = "com.bilibili.azurlane";
-    private static final String BACKUP_DIR_NAME = "com.bilibili.azurlane.al_keep";
-    private static final String ROOT_ANDROID_DATA = "/data/media/0/Android/data";
+    private static final String APP_VERSION = "2.0.0";
+    private static final String PREFS_NAME = "al_swap_helper_prefs";
+    private static final String KEY_MIRROR = "custom_mirror";
+    private static final String KEY_JMBQ_UNLOCKED = "jmbq_unlocked";
+    private static final String UNLOCK_PWD_SHA256 = "b7ab30a912521ac36e433a5cfc8b5c1037884487af45ae5311ced235ee77faef";
 
     private static final int REQ_STORAGE_PERM = 1001;
-    private static final int REQ_PICK_APK = 1002;
+    private static final int REQ_PICK_APK_INSTALL = 1002;
     private static final int REQ_PICK_OVERLAY_DIR = 1003;
     private static final int REQ_UNINSTALL = 1004;
     private static final int REQ_SHIZUKU_PERM = 1005;
+    private static final int REQ_PICK_APK_REPACK = 1006;
+    private static final int REQ_PICK_JMBQ_ZIP = 1007;
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final List<View> busyControls = new ArrayList<>();
+    private final StringBuilder logBuf = new StringBuilder();
 
+    private PrivShell shell;
+    private GameDataManager dataMgr;
+    private RepoManager repoMgr;
+    private ApkRepacker repacker;
+    private SharedPreferences prefs;
+
+    private volatile boolean busy = false;
+
+    // UI views
     private TextView tvStatus;
     private TextView tvOverlaySource;
+    private TextView tvRepackSource;
+    private TextView tvRepackProgress;
+    private ProgressBar pbRepack;
     private TextView tvSelectedApk;
     private TextView tvLog;
     private ScrollView logScroll;
-
-    private Button btnGrantPerm;
     private Button btnShizukuPerm;
-    private Button btnStep1Backup;
-    private Button btnStep2Uninstall;
-    private Button btnStep3InstallApk;
-    private Button btnStep4RestoreApply;
-    private Button btnOnlyApplyOverlay;
-    private Button btnFixLoading;
-    private Button btnFixPerm;
-    private Button btnDiagnose;
-    private Button btnLaunchGame;
+    private Button btnGrantPerm;
 
-    private boolean hasRoot = false;
-    private boolean useDataMediaRoot = false;
-    private boolean shizukuBinderReady = false;
-    private boolean shizukuGranted = false;
-    private int shizukuUid = -1;
-    private boolean busy = false;
+    // Hidden JMBQ section
+    private LinearLayout jmbqPanel;
+    private CheckBox cbIncludeJmbq;
+    private TextView tvJmbqSource;
+    private int versionTapCount = 0;
+    private long lastVersionTapMs = 0;
 
+    // Overlay / Patch state
+    private final List<RepoManager.PackInfo> remotePacks = new ArrayList<>();
+    private RepoManager.PackInfo selectedRemotePack = null;
     private Uri customOverlayTreeUri = null;
     private String customOverlayLabel = null;
-    private Uri selectedApkUri = null;
-    private String selectedApkName = null;
+    private int builtInOverlayCount = 14;
 
-    private final StringBuilder logBuf = new StringBuilder();
+    // Local repack source state: true = use installed base.apk, false = use repackSrcUri
+    private boolean useInstalledBaseApk = true;
+    private Uri repackSrcUri = null;
+    private String repackSrcName = null;
+    private File lastBuiltApk = null;
 
-    private final Shizuku.OnBinderReceivedListener shizukuBinderListener = () -> {
-        updateShizukuState();
-        runOnUiThread(this::refreshStatus);
-    };
+    // Optional local JMBQ zip override
+    private Uri localJmbqZipUri = null;
+    private String localJmbqZipName = null;
+
+    private final Shizuku.OnBinderReceivedListener shizukuBinderListener = () ->
+            executor.execute(() -> {
+                shell.updateShizukuState();
+                refreshStatusAsync();
+            });
 
     private final Shizuku.OnRequestPermissionResultListener shizukuPermListener = (requestCode, grantResult) -> {
         if (requestCode == REQ_SHIZUKU_PERM) {
-            updateShizukuState();
-            if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                appendLog("Shizuku 授权成功（UID=" + shizukuUid + "），Android/data 读写通道已就绪！");
-            } else {
-                appendLog("Shizuku 授权被拒绝，请重新点击授权。");
-            }
-            runOnUiThread(this::refreshStatus);
+            executor.execute(() -> {
+                shell.probeChannelsBlocking();
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    appendLog("Shizuku 授权成功（UID=" + shell.getShizukuUid() + "），Android/data 读写通道已就绪！");
+                } else {
+                    appendLog("Shizuku 授权被拒绝，请重新点击授权。");
+                }
+                refreshStatusAsync();
+            });
         }
     };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        shell = new PrivShell();
+        dataMgr = new GameDataManager(this, shell);
+        repoMgr = new RepoManager(this);
+        repoMgr.setCustomMirrorPrefix(prefs.getString(KEY_MIRROR, ""));
+        repacker = new ApkRepacker(this);
+        builtInOverlayCount = dataMgr.countBuiltInOverlayFiles();
+
         buildUi();
         try {
             Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener);
             Shizuku.addRequestPermissionResultListener(shizukuPermListener);
         } catch (Throwable ignored) {}
-        checkChannelsAsync();
+
+        executor.execute(() -> {
+            shell.probeChannelsBlocking();
+            refreshStatusAsync();
+        });
+        fetchRemoteIndexAsync(true);
     }
 
     @Override
@@ -135,260 +161,192 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        updateShizukuState();
-        refreshStatus();
+        refreshStatusAsync();
     }
 
-    private void updateShizukuState() {
-        try {
-            shizukuBinderReady = Shizuku.pingBinder();
-            if (shizukuBinderReady) {
-                shizukuGranted = (Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED);
-                shizukuUid = shizukuGranted ? Shizuku.getUid() : -1;
-            } else {
-                shizukuGranted = false;
-                shizukuUid = -1;
-            }
-        } catch (Throwable e) {
-            shizukuBinderReady = false;
-            shizukuGranted = false;
-            shizukuUid = -1;
-        }
-    }
-
-    private boolean isShizukuRoot() {
-        return shizukuGranted && shizukuUid == 0;
-    }
-
-    private boolean hasPrivShell() {
-        return hasRoot || shizukuGranted;
-    }
-
-    private boolean isAndroid11Blocked() {
-        return Build.VERSION.SDK_INT >= 30 && !hasPrivShell();
-    }
-
-    private int dp(int v) {
-        return (int) TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
-    }
-
-    private GradientDrawable roundBg(int color, int radiusDp) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(color);
-        gd.setCornerRadius(dp(radiusDp));
-        return gd;
-    }
-
-    private LinearLayout makeCard(LinearLayout parent, String title) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(roundBg(0xFF1B2434, 12));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(12);
-        card.setLayoutParams(lp);
-
-        TextView tv = new TextView(this);
-        tv.setText(title);
-        tv.setTextColor(0xFF8EC5FF);
-        tv.setTextSize(15);
-        tv.setTypeface(null, Typeface.BOLD);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tlp.bottomMargin = dp(8);
-        tv.setLayoutParams(tlp);
-        card.addView(tv);
-
-        parent.addView(card);
-        return card;
-    }
-
-    private Button makeBtn(String text, int bgColor, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
-        b.setTextSize(13);
-        b.setBackground(roundBg(bgColor, 8));
-        b.setPadding(dp(10), dp(10), dp(10), dp(10));
-        b.setOnClickListener(listener);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(6);
-        b.setLayoutParams(lp);
-        return b;
+    private <T extends View> T trackBusy(T v) {
+        busyControls.add(v);
+        return v;
     }
 
     private void buildUi() {
+        UiKit ui = new UiKit(this);
         ScrollView rootScroll = new ScrollView(this);
         rootScroll.setBackgroundColor(0xFF0F1622);
         rootScroll.setFillViewport(true);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(14), dp(18), dp(14), dp(24));
+        root.setPadding(ui.dp(14), ui.dp(18), ui.dp(14), ui.dp(24));
         rootScroll.addView(root);
 
-        // Header
+        // Header + clickable version text (30 taps to unlock hidden option)
         TextView header = new TextView(this);
-        header.setText("碧蓝航线 · 免重下换包与资源同步助手 v" + APP_VERSION);
+        header.setText("碧蓝航线 · 免重下换包与本地打包助手");
         header.setTextColor(Color.WHITE);
         header.setTextSize(18);
         header.setTypeface(null, Typeface.BOLD);
         header.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hlp.bottomMargin = dp(12);
-        header.setLayoutParams(hlp);
         root.addView(header);
 
+        TextView tvVersion = new TextView(this);
+        tvVersion.setText("v" + APP_VERSION);
+        tvVersion.setTextColor(0xFF94A3B8);
+        tvVersion.setTextSize(12);
+        tvVersion.setGravity(Gravity.CENTER_HORIZONTAL);
+        tvVersion.setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(10));
+        tvVersion.setOnClickListener(v -> onVersionTapped());
+        root.addView(tvVersion);
+
         // Card 1: Status & Permission
-        LinearLayout statusCard = makeCard(root, "一、当前状态与权限通道（Root / Shizuku）");
+        LinearLayout statusCard = ui.makeCard(root, "一、当前状态与权限通道（Root / Shizuku）");
         tvStatus = new TextView(this);
         tvStatus.setTextColor(0xFFDDE7F5);
         tvStatus.setTextSize(13);
-        tvStatus.setLineSpacing(dp(3), 1.0f);
+        tvStatus.setLineSpacing(ui.dp(3), 1.0f);
+        tvStatus.setText("正在检测设备通道与游戏状态...");
         statusCard.addView(tvStatus);
 
-        LinearLayout permRow = new LinearLayout(this);
-        permRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams prlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        prlp.topMargin = dp(8);
-        permRow.setLayoutParams(prlp);
+        btnShizukuPerm = ui.makeBtn("授权 Shizuku", 0xFF0284C7, v -> requestShizukuPermission());
+        btnGrantPerm = ui.makeBtn("存储/安装权限", 0xFF2D6CDF, v -> requestAllPermissions());
+        Button btnRefresh = ui.makeBtn("刷新", 0xFF334155, v -> executor.execute(() -> {
+            shell.probeChannelsBlocking();
+            refreshStatusAsync();
+        }));
+        ui.makeRow(statusCard, 8, new View[]{btnShizukuPerm, btnGrantPerm, btnRefresh}, new float[]{1f, 1f, 0.55f});
 
-        btnShizukuPerm = makeBtn("授权 Shizuku", 0xFF0284C7, v -> requestShizukuPermission());
-        LinearLayout.LayoutParams b0lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        b0lp.rightMargin = dp(6);
-        btnShizukuPerm.setLayoutParams(b0lp);
-        permRow.addView(btnShizukuPerm);
-
-        btnGrantPerm = makeBtn("存储/安装权限", 0xFF2D6CDF, v -> requestAllPermissions());
-        LinearLayout.LayoutParams b1lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        b1lp.rightMargin = dp(6);
-        btnGrantPerm.setLayoutParams(b1lp);
-        permRow.addView(btnGrantPerm);
-
-        Button btnRefresh = makeBtn("刷新", 0xFF334155, v -> {
-            checkChannelsAsync();
-            refreshStatus();
-        });
-        LinearLayout.LayoutParams b2lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.55f);
-        btnRefresh.setLayoutParams(b2lp);
-        permRow.addView(btnRefresh);
-        statusCard.addView(permRow);
-
-        // Card 2: Overlay Source
-        LinearLayout overlayCard = makeCard(root, "二、差异文件来源（默认使用内置包）");
+        // Card 2: Versioned Overlay & Patch Source (GitHub Release + Mirror + Built-in fallback)
+        LinearLayout ovCard = ui.makeCard(root, "二、仓库版本与差异文件来源（内置镜像加速）");
         tvOverlaySource = new TextView(this);
         tvOverlaySource.setTextColor(0xFF93E5AB);
         tvOverlaySource.setTextSize(13);
-        tvOverlaySource.setText("当前来源：内置差异包（16 个文件，无需额外下载）");
-        overlayCard.addView(tvOverlaySource);
+        ovCard.addView(tvOverlaySource);
+        updateOverlaySourceText();
 
-        LinearLayout ovRow = new LinearLayout(this);
-        ovRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams ovlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        ovlp.topMargin = dp(8);
-        ovRow.setLayoutParams(ovlp);
+        Button btnFetchIdx = trackBusy(ui.makeBtn("检查仓库更新", 0xFF0284C7, v -> fetchRemoteIndexAsync(false)));
+        Button btnPickVer = trackBusy(ui.makeBtn("选择仓库版本", 0xFF2563EB, v -> showPackPickerDialog()));
+        Button btnMirror = trackBusy(ui.makeBtn("镜像设置", 0xFF334155, v -> showMirrorDialog()));
+        ui.makeRow(ovCard, 8, new View[]{btnFetchIdx, btnPickVer, btnMirror}, new float[]{1f, 1f, 0.8f});
 
-        Button btnPickDir = makeBtn("选择其它差异文件夹", 0xFF2563EB, v -> pickCustomOverlayFolder());
-        LinearLayout.LayoutParams o1lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        o1lp.rightMargin = dp(6);
-        btnPickDir.setLayoutParams(o1lp);
-        ovRow.addView(btnPickDir);
-
-        Button btnResetOv = makeBtn("恢复内置差异包", 0xFF475569, v -> {
+        Button btnPickDir = trackBusy(ui.makeBtn("选择自定义差异文件夹", 0xFF475569, v -> pickCustomOverlayFolder()));
+        Button btnResetOv = trackBusy(ui.makeBtn("切回离线内置包", 0xFF334155, v -> {
             customOverlayTreeUri = null;
             customOverlayLabel = null;
+            selectedRemotePack = null;
             updateOverlaySourceText();
-            appendLog("已切换回内置差异包（16 个文件）。");
-        });
-        LinearLayout.LayoutParams o2lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f);
-        btnResetOv.setLayoutParams(o2lp);
-        ovRow.addView(btnResetOv);
-        overlayCard.addView(ovRow);
+            appendLog("已切回离线内置差异包（" + builtInOverlayCount + " 个文件）。");
+        }));
+        ui.makeRow(ovCard, 6, new View[]{btnPickDir, btnResetOv}, new float[]{1.15f, 0.85f});
 
-        // Card 3: 4-Step Wizard
-        LinearLayout stepCard = makeCard(root, "三、免重下保数据换包步骤");
+        // Card 3: On-device APK Repack & Sign
+        LinearLayout repackCard = ui.makeCard(root, "三、本地打包修改版 APK（无需重下 2 GB 安装包）");
+        tvRepackSource = new TextView(this);
+        tvRepackSource.setTextColor(0xFFCBD5E1);
+        tvRepackSource.setTextSize(12);
+        tvRepackSource.setText("源 APK：自动读取本机已装游戏 base.apk（支持官方原版与已装修改版）");
+        repackCard.addView(tvRepackSource);
 
-        btnStep1Backup = makeBtn("步骤 1 · 备份现有游戏数据（瞬时平移，不占空间）", 0xFF0E7490, v -> runStep1Backup());
-        stepCard.addView(btnStep1Backup);
+        Button btnUseInstalled = trackBusy(ui.makeBtn("用本机已装 APK", 0xFF0E7490, v -> {
+            useInstalledBaseApk = true;
+            repackSrcUri = null;
+            repackSrcName = null;
+            updateRepackSourceText();
+            appendLog("已切换为读取本机已装碧蓝航线 base.apk 作为打包基底。");
+        }));
+        Button btnPickRepackApk = trackBusy(ui.makeBtn("手动选择本地 APK", 0xFF1D4ED8, v -> pickApkForAction(REQ_PICK_APK_REPACK)));
+        ui.makeRow(repackCard, 8, new View[]{btnUseInstalled, btnPickRepackApk}, new float[]{1f, 1f});
 
-        btnStep2Uninstall = makeBtn("步骤 2 · 卸载当前旧版游戏（未备份自动拦截）", 0xFFB45309, v -> runStep2Uninstall());
-        stepCard.addView(btnStep2Uninstall);
+        // Hidden JMBQ 3.4.0 panel (invisible until unlocked via 30 taps + password)
+        jmbqPanel = new LinearLayout(this);
+        jmbqPanel.setOrientation(LinearLayout.VERTICAL);
+        jmbqPanel.setBackground(ui.roundBg(0xFF271E38, 8));
+        jmbqPanel.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
+        LinearLayout.LayoutParams jlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        jlp.topMargin = ui.dp(8);
+        jmbqPanel.setLayoutParams(jlp);
+
+        cbIncludeJmbq = new CheckBox(this);
+        cbIncludeJmbq.setText("附加打包 JMBQ 3.4.0（从 JMBQ01/azurlan 拉取原版包并汇编）");
+        cbIncludeJmbq.setTextColor(0xFFE9D5FF);
+        cbIncludeJmbq.setTextSize(12);
+        jmbqPanel.addView(cbIncludeJmbq);
+
+        tvJmbqSource = new TextView(this);
+        tvJmbqSource.setTextColor(0xFFC4B5FD);
+        tvJmbqSource.setTextSize(11);
+        tvJmbqSource.setText("JMBQ 来源：在线拉取 JMBQ01/azurlan (MOD_MENU_3.4.0.zip)");
+        jmbqPanel.addView(tvJmbqSource);
+
+        Button btnPickJmbq = trackBusy(ui.makeBtn("自选本地 JMBQ 包", 0xFF6D28D9, v -> pickApkForAction(REQ_PICK_JMBQ_ZIP)));
+        Button btnHideJmbq = trackBusy(ui.makeBtn("重新隐藏", 0xFF475569, v -> {
+            prefs.edit().putBoolean(KEY_JMBQ_UNLOCKED, false).apply();
+            cbIncludeJmbq.setChecked(false);
+            localJmbqZipUri = null;
+            localJmbqZipName = null;
+            jmbqPanel.setVisibility(View.GONE);
+            appendLog("已重新隐藏 JMBQ 附加打包选项。");
+        }));
+        ui.makeRow(jmbqPanel, 6, new View[]{btnPickJmbq, btnHideJmbq}, new float[]{1.2f, 0.8f});
+        jmbqPanel.setVisibility(prefs.getBoolean(KEY_JMBQ_UNLOCKED, false) ? View.VISIBLE : View.GONE);
+        repackCard.addView(jmbqPanel);
+
+        pbRepack = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        pbRepack.setMax(100);
+        pbRepack.setProgress(0);
+        LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(14));
+        pblp.topMargin = ui.dp(8);
+        pbRepack.setLayoutParams(pblp);
+        repackCard.addView(pbRepack);
+
+        tvRepackProgress = new TextView(this);
+        tvRepackProgress.setTextColor(0xFF94A3B8);
+        tvRepackProgress.setTextSize(11);
+        tvRepackProgress.setText("就绪：等待开始打包");
+        repackCard.addView(tvRepackProgress);
+
+        Button btnStartRepack = trackBusy(ui.makeBtn("开始本地打包并签名（保留原调试证书可覆盖更新）", 0xFF15803D, v -> runLocalRepack(false)));
+        repackCard.addView(btnStartRepack);
+
+        Button btnRepackInstall = trackBusy(ui.makeBtn("打包完成后直接安装", 0xFF047857, v -> runLocalRepack(true)));
+        Button btnInstallBuilt = trackBusy(ui.makeBtn("安装上次打包产物", 0xFF334155, v -> installLastBuiltApk()));
+        ui.makeRow(repackCard, 6, new View[]{btnRepackInstall, btnInstallBuilt}, new float[]{1.1f, 0.9f});
+
+        // Card 4: 4-Step Swap Wizard
+        LinearLayout stepCard = ui.makeCard(root, "四、免重下保数据换包步骤（首次从官方版换包必用）");
+        stepCard.addView(trackBusy(ui.makeBtn("步骤 1 · 备份现有游戏数据（瞬时平移，不占空间）", 0xFF0E7490, v -> runStep1Backup())));
+        stepCard.addView(trackBusy(ui.makeBtn("步骤 2 · 卸载当前旧版游戏（未备份自动拦截）", 0xFFB45309, v -> runStep2Uninstall())));
 
         tvSelectedApk = new TextView(this);
         tvSelectedApk.setTextColor(0xFFCBD5E1);
         tvSelectedApk.setTextSize(12);
-        tvSelectedApk.setText("尚未选择要安装的 APK 文件");
+        tvSelectedApk.setText("若已用上方本地打包或已有现成 APK，可直接点击步骤 3 安装");
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        slp.topMargin = dp(8);
+        slp.topMargin = ui.dp(6);
         tvSelectedApk.setLayoutParams(slp);
         stepCard.addView(tvSelectedApk);
 
-        btnStep3InstallApk = makeBtn("步骤 3 · 选择修改版 APK 文件并安装", 0xFF1D4ED8, v -> pickApkAndInstall());
-        stepCard.addView(btnStep3InstallApk);
+        stepCard.addView(trackBusy(ui.makeBtn("步骤 3 · 选择修改版 APK 文件并安装", 0xFF1D4ED8, v -> pickApkForAction(REQ_PICK_APK_INSTALL))));
+        stepCard.addView(trackBusy(ui.makeBtn("步骤 4 · 恢复数据、修正权限并写入差异文件", 0xFF15803D, v -> runStep4RestoreAndApply(true))));
 
-        btnStep4RestoreApply = makeBtn("步骤 4 · 恢复数据、修正权限并写入差异文件", 0xFF15803D, v -> runStep4RestoreAndApply(true));
-        stepCard.addView(btnStep4RestoreApply);
+        Button btnOnlyOv = trackBusy(ui.makeBtn("仅写入差异文件", 0xFF334155, v -> runStep4RestoreAndApply(false)));
+        Button btnLaunch = trackBusy(ui.makeBtn("启动游戏", 0xFF0F766E, v -> launchTargetGame()));
+        ui.makeRow(stepCard, 8, new View[]{btnOnlyOv, btnLaunch}, new float[]{1.15f, 0.85f});
 
-        LinearLayout extraRow = new LinearLayout(this);
-        extraRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams exlp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        exlp.topMargin = dp(8);
-        extraRow.setLayoutParams(exlp);
+        // Card 5: Repair & Diagnostics
+        LinearLayout diagCard = ui.makeCard(root, "五、权限修复与问题诊断");
+        Button btnFixPerm = trackBusy(ui.makeBtn("修复目录属主/嵌套", 0xFF6D28D9, v -> runFixOwnershipOnly()));
+        Button btnDiag = trackBusy(ui.makeBtn("生成检测报告并复制", 0xFF0284C7, v -> runDiagnosticReport()));
+        ui.makeRow(diagCard, 0, new View[]{btnFixPerm, btnDiag}, new float[]{0.9f, 1.1f});
 
-        btnOnlyApplyOverlay = makeBtn("仅写入差异文件", 0xFF334155, v -> runStep4RestoreAndApply(false));
-        LinearLayout.LayoutParams e1lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        e1lp.rightMargin = dp(6);
-        btnOnlyApplyOverlay.setLayoutParams(e1lp);
-        extraRow.addView(btnOnlyApplyOverlay);
-
-        btnFixLoading = makeBtn("修复卡Loading(免装包)", 0xFF0D9488, v -> runFixLoadingOnly());
-        LinearLayout.LayoutParams e2lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f);
-        e2lp.rightMargin = dp(6);
-        btnFixLoading.setLayoutParams(e2lp);
-        extraRow.addView(btnFixLoading);
-
-        btnLaunchGame = makeBtn("启动游戏", 0xFF0F766E, v -> launchTargetGame());
-        LinearLayout.LayoutParams e3lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f);
-        btnLaunchGame.setLayoutParams(e3lp);
-        extraRow.addView(btnLaunchGame);
-        stepCard.addView(extraRow);
-
-        // Card 4: Repair & Diagnostics
-        LinearLayout diagCard = makeCard(root, "四、权限修复与问题诊断");
-        LinearLayout diagRow = new LinearLayout(this);
-        diagRow.setOrientation(LinearLayout.HORIZONTAL);
-        diagRow.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        btnFixPerm = makeBtn("修复目录属主/嵌套", 0xFF6D28D9, v -> runFixOwnershipOnly());
-        LinearLayout.LayoutParams d1lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f);
-        d1lp.rightMargin = dp(6);
-        btnFixPerm.setLayoutParams(d1lp);
-        diagRow.addView(btnFixPerm);
-
-        btnDiagnose = makeBtn("生成检测报告并复制", 0xFF0284C7, v -> runDiagnosticReport());
-        LinearLayout.LayoutParams d2lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f);
-        btnDiagnose.setLayoutParams(d2lp);
-        diagRow.addView(btnDiagnose);
-        diagCard.addView(diagRow);
-
-        // Card 5: Log
-        LinearLayout logCard = makeCard(root, "五、执行日志");
+        // Card 6: Log
+        LinearLayout logCard = ui.makeCard(root, "六、执行日志");
         logScroll = new ScrollView(this);
-        logScroll.setBackground(roundBg(0xFF0B101A, 8));
-        logScroll.setPadding(dp(10), dp(8), dp(10), dp(8));
-        LinearLayout.LayoutParams lslp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(200));
-        logScroll.setLayoutParams(lslp);
+        logScroll.setBackground(ui.roundBg(0xFF0B101A, 8));
+        logScroll.setPadding(ui.dp(10), ui.dp(8), ui.dp(10), ui.dp(8));
+        logScroll.setLayoutParams(new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ui.dp(200)));
 
         tvLog = new TextView(this);
         tvLog.setTextColor(0xFFB8C7DC);
@@ -398,9 +356,241 @@ public class MainActivity extends Activity {
         logCard.addView(logScroll);
 
         setContentView(rootScroll);
-        appendLog("助手 v" + APP_VERSION + " 已就绪（支持 Root 与 Shizuku 免 Root 通道）。未 Root 的 Android 11+ 手机请先激活 Shizuku 并点击「授权 Shizuku」。");
+        appendLog("助手 v" + APP_VERSION + " 已就绪：支持仓库版本更新、本地流式打包签名、以及 Root/Shizuku 免重下换包。");
     }
 
+    // -------------------------------------------------------------------------
+    // Hidden JMBQ unlock: 30 taps on version text -> password dialog
+    // -------------------------------------------------------------------------
+    private void onVersionTapped() {
+        long now = System.currentTimeMillis();
+        if (now - lastVersionTapMs > 3000) {
+            versionTapCount = 0;
+        }
+        lastVersionTapMs = now;
+        versionTapCount++;
+        if (versionTapCount >= 30) {
+            versionTapCount = 0;
+            showUnlockPasswordDialog();
+        }
+    }
+
+    private void showUnlockPasswordDialog() {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setHint("请输入口令");
+        new AlertDialog.Builder(this)
+                .setTitle("高级选项验证")
+                .setView(input)
+                .setPositiveButton("确认", (d, w) -> {
+                    String pwd = input.getText().toString().trim();
+                    if (UNLOCK_PWD_SHA256.equalsIgnoreCase(IoUtils.sha256String(pwd))) {
+                        prefs.edit().putBoolean(KEY_JMBQ_UNLOCKED, true).apply();
+                        jmbqPanel.setVisibility(View.VISIBLE);
+                        appendLog("已解锁隐藏选项：附加打包 JMBQ 3.4.0（拉取自 JMBQ01/azurlan）。");
+                        Toast.makeText(this, "已解锁隐藏打包选项", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "口令错误", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // -------------------------------------------------------------------------
+    // Remote repo index & mirror config
+    // -------------------------------------------------------------------------
+    private void fetchRemoteIndexAsync(boolean silent) {
+        if (!silent && busy) return;
+        executor.execute(() -> {
+            try {
+                if (!silent) appendLog("正在从公开仓库拉取差异/补丁版本索引...");
+                List<RepoManager.PackInfo> list = repoMgr.fetchIndex();
+                synchronized (remotePacks) {
+                    remotePacks.clear();
+                    remotePacks.addAll(list);
+                    if (!list.isEmpty() && selectedRemotePack == null && customOverlayTreeUri == null) {
+                        selectedRemotePack = list.get(0);
+                    }
+                }
+                runOnUiThread(this::updateOverlaySourceText);
+                appendLog("仓库索引同步成功：共 " + list.size() + " 个版本，最新为 " + (list.isEmpty() ? "无" : list.get(0).tag));
+            } catch (Exception e) {
+                if (!silent) appendLog("拉取仓库索引失败：" + e.getMessage());
+            }
+        });
+    }
+
+    private void showPackPickerDialog() {
+        final List<RepoManager.PackInfo> snapshot;
+        synchronized (remotePacks) {
+            snapshot = new ArrayList<>(remotePacks);
+        }
+        if (snapshot.isEmpty()) {
+            Toast.makeText(this, "尚未拉取到仓库版本，请先点击「检查仓库更新」", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] labels = new String[snapshot.size()];
+        for (int i = 0; i < snapshot.size(); i++) {
+            RepoManager.PackInfo p = snapshot.get(i);
+            labels[i] = p.tag + " (" + p.date + ")\n" + p.notes;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择仓库差异与补丁版本")
+                .setItems(labels, (d, which) -> {
+                    selectedRemotePack = snapshot.get(which);
+                    customOverlayTreeUri = null;
+                    customOverlayLabel = null;
+                    updateOverlaySourceText();
+                    appendLog("已切换至仓库版本：" + selectedRemotePack.tag + "（" + selectedRemotePack.notes + "）");
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void showMirrorDialog() {
+        EditText input = new EditText(this);
+        input.setText(repoMgr.getCustomMirrorPrefix());
+        input.setHint("留空使用内置镜像轮询，例如 https://ghfast.top/");
+        new AlertDialog.Builder(this)
+                .setTitle("自定义 GitHub 镜像前缀")
+                .setMessage("已内置 ghfast.top / gh-proxy.com / mirror.ghproxy.com 自动轮询；如需指定其它镜像可填写前缀：")
+                .setView(input)
+                .setPositiveButton("保存", (d, w) -> {
+                    String val = input.getText().toString().trim();
+                    prefs.edit().putString(KEY_MIRROR, val).apply();
+                    repoMgr.setCustomMirrorPrefix(val);
+                    appendLog(val.isEmpty() ? "已恢复内置镜像自动轮询。" : ("已设置自定义镜像前缀：" + val));
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    // -------------------------------------------------------------------------
+    // Local APK Repack & Sign
+    // -------------------------------------------------------------------------
+    private void runLocalRepack(final boolean autoInstall) {
+        if (busy) return;
+        final RepoManager.PackInfo pack = selectedRemotePack;
+        if (pack == null || pack.patchAsset == null) {
+            appendLog("尚未选定包含 APK 补丁载荷的仓库版本，请先点击「检查仓库更新」。");
+            Toast.makeText(this, "请先拉取仓库版本索引", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final boolean includeJmbq = (jmbqPanel.getVisibility() == View.VISIBLE && cbIncludeJmbq.isChecked());
+
+        setBusy(true);
+        executor.execute(() -> {
+            try {
+                // 1. Resolve source APK (installed base.apk or SAF Uri)
+                File srcFile = null;
+                Uri srcUri = null;
+                if (useInstalledBaseApk) {
+                    srcFile = dataMgr.getInstalledBaseApk();
+                    if (srcFile == null) {
+                        appendLog("未读取到本机已装游戏的 base.apk，请先安装游戏或点击「手动选择本地 APK」。");
+                        return;
+                    }
+                    boolean isMod = dataMgr.isInstalledModifiedEdition();
+                    appendLog("已定位本机已装 APK：" + srcFile.getAbsolutePath() + " (" + IoUtils.formatBytes(srcFile.length())
+                            + "，" + (isMod ? "当前为修改版，将就地更新" : "当前为官方原版") + ")");
+                } else {
+                    if (repackSrcUri == null) {
+                        appendLog("请先选择本地源 APK 文件。");
+                        return;
+                    }
+                    srcUri = repackSrcUri;
+                    appendLog("使用用户所选源 APK：" + repackSrcName);
+                }
+
+                // 2. Download & verify patch.zip from public repo
+                updateRepackProgress(2, "准备功能还原补丁载荷 (" + pack.tag + ")...");
+                File patchZip = repoMgr.ensureAssetDownloaded(pack.tag, "patch.zip", pack.patchAsset, (done, tot, st) -> {
+                    int pct = (tot > 0) ? (int) (2 + (done * 10L) / tot) : 5;
+                    updateRepackProgress(pct, st);
+                });
+
+                // 3. Optional JMBQ 3.4.0 archive
+                File jmbqZip = null;
+                if (includeJmbq) {
+                    if (localJmbqZipUri != null) {
+                        jmbqZip = new File(getExternalCacheDir() != null ? getExternalCacheDir() : getCacheDir(), "local_jmbq.zip");
+                        try (InputStream in = getContentResolver().openInputStream(localJmbqZipUri);
+                             OutputStream out = new FileOutputStream(jmbqZip)) {
+                            if (in == null) throw new IllegalStateException("无法读取所选本地 JMBQ 包");
+                            IoUtils.copyStream(in, out, new byte[128 * 1024]);
+                        }
+                        appendLog("已加载本地 JMBQ 包：" + localJmbqZipName);
+                    } else {
+                        updateRepackProgress(10, "正在从 JMBQ01/azurlan 拉取 MOD_MENU_3.4.0.zip...");
+                        jmbqZip = repoMgr.ensureJmbq340Downloaded((done, tot, st) ->
+                                updateRepackProgress(11, "JMBQ " + st));
+                    }
+                }
+
+                // 4. Repack & sign
+                File outDir = getExternalFilesDir("built_apks");
+                if (outDir == null) outDir = new File(getFilesDir(), "built_apks");
+                String outName = "AzurLane_" + pack.tag + (includeJmbq ? "_JMBQ3.4.0" : "_Restore") + "_signed.apk";
+                File outApk = new File(outDir, outName);
+
+                repacker.repackAndSign(srcFile, srcUri, patchZip, jmbqZip, outApk, new ApkRepacker.Callback() {
+                    @Override public void onLog(String msg) { appendLog(msg); }
+                    @Override public void onProgress(int pct, String stage) { updateRepackProgress(pct, stage); }
+                });
+                lastBuiltApk = outApk;
+                runOnUiThread(() -> tvSelectedApk.setText("最新本地打包产物：" + outApk.getName()));
+
+                if (autoInstall) {
+                    appendLog("开始安装刚打包的 APK...");
+                    ApkInstaller.installApkFile(MainActivity.this, shell, outApk, new ApkInstaller.InstallCallback() {
+                        @Override public void onLog(String msg) { appendLog(msg); }
+                        @Override public void onDone(boolean success, String message) {
+                            appendLog(message);
+                            if (success) {
+                                appendLog("提示：若是首次从官方版换包，请继续点击步骤 4 恢复数据并写入差异文件；若是修改版就地升级，可直接点「仅写入差异文件」或启动游戏！");
+                            }
+                            refreshStatusAsync();
+                        }
+                    });
+                } else {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "本地打包成功！可点击安装", Toast.LENGTH_LONG).show());
+                }
+            } catch (Exception e) {
+                appendLog("本地打包失败：" + e.getMessage());
+                updateRepackProgress(0, "打包失败：" + e.getMessage());
+            } finally {
+                setBusy(false);
+            }
+        });
+    }
+
+    private void installLastBuiltApk() {
+        if (busy) return;
+        if (lastBuiltApk == null || !lastBuiltApk.exists()) {
+            Toast.makeText(this, "尚无本地打包产物，请先点击开始本地打包", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 26 && !shell.hasPrivShell() && !getPackageManager().canRequestPackageInstalls()) {
+            requestAllPermissions();
+            return;
+        }
+        setBusy(true);
+        executor.execute(() -> {
+            ApkInstaller.installApkFile(this, shell, lastBuiltApk, new ApkInstaller.InstallCallback() {
+                @Override public void onLog(String msg) { appendLog(msg); }
+                @Override public void onDone(boolean success, String message) {
+                    appendLog(message);
+                    setBusy(false);
+                    refreshStatusAsync();
+                }
+            });
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // Status, permissions & swap steps (all shell I/O off the main thread!)
+    // -------------------------------------------------------------------------
     private void appendLog(final String msg) {
         runOnUiThread(() -> {
             if (logBuf.length() > 0) logBuf.append("\n");
@@ -413,37 +603,99 @@ public class MainActivity extends Activity {
     private void setBusy(final boolean b) {
         busy = b;
         runOnUiThread(() -> {
-            btnStep1Backup.setEnabled(!b);
-            btnStep2Uninstall.setEnabled(!b);
-            btnStep3InstallApk.setEnabled(!b);
-            btnStep4RestoreApply.setEnabled(!b);
-            btnOnlyApplyOverlay.setEnabled(!b);
-            btnFixLoading.setEnabled(!b);
-            btnFixPerm.setEnabled(!b);
-            btnDiagnose.setEnabled(!b);
+            for (View v : busyControls) v.setEnabled(!b);
         });
     }
 
-    private void checkChannelsAsync() {
-        executor.execute(() -> {
-            updateShizukuState();
-            boolean r = runDirectSu("id").contains("uid=0");
-            boolean dm = false;
-            if (r) {
-                dm = runDirectSu("[ -d \"" + ROOT_ANDROID_DATA + "\" ] && echo YES || echo NO").trim().equals("YES");
-            } else if (isShizukuRoot()) {
-                dm = runShizukuCmd("[ -d \"" + ROOT_ANDROID_DATA + "\" ] && echo YES || echo NO").trim().equals("YES");
-            }
-            hasRoot = r;
-            useDataMediaRoot = dm;
-            runOnUiThread(this::refreshStatus);
+    private void updateRepackProgress(final int pct, final String stage) {
+        runOnUiThread(() -> {
+            pbRepack.setProgress(Math.max(0, Math.min(100, pct)));
+            tvRepackProgress.setText(pct + "% · " + stage);
         });
+    }
+
+    private void updateOverlaySourceText() {
+        if (customOverlayTreeUri != null) {
+            tvOverlaySource.setText("当前来源：自定义差异文件夹 [" + customOverlayLabel + "]");
+            tvOverlaySource.setTextColor(0xFFFDE68A);
+        } else if (selectedRemotePack != null) {
+            tvOverlaySource.setText("当前版本：" + selectedRemotePack.tag + " (" + selectedRemotePack.date + ")\n" + selectedRemotePack.notes);
+            tvOverlaySource.setTextColor(0xFF93E5AB);
+        } else {
+            tvOverlaySource.setText("当前来源：离线内置差异包（" + builtInOverlayCount + " 个文件）");
+            tvOverlaySource.setTextColor(0xFF93E5AB);
+        }
+    }
+
+    private void updateRepackSourceText() {
+        if (useInstalledBaseApk) {
+            tvRepackSource.setText("源 APK：自动读取本机已装游戏 base.apk（官方版/修改版均可）");
+        } else {
+            tvRepackSource.setText("源 APK：已选文件 [" + repackSrcName + "]");
+        }
+    }
+
+    private void refreshStatusAsync() {
+        executor.execute(() -> {
+            shell.updateShizukuState();
+            String ver = dataMgr.getInstalledVersion();
+            int uid = dataMgr.getTargetAppUid();
+            boolean isMod = ver != null && dataMgr.isInstalledModifiedEdition();
+            String targetPath = dataMgr.getTargetPath();
+            String bakPath = dataMgr.getBackupPath();
+            boolean blocked = shell.isAndroid11Blocked();
+            boolean dataExists = !blocked && shell.pathIsDir(targetPath);
+            boolean hashesExists = !blocked && shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv");
+            boolean bakExists = !blocked && shell.pathIsDir(bakPath);
+            boolean storageOk = hasStoragePermission();
+            boolean installOk = Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls();
+
+            String channelStr;
+            if (shell.hasRoot()) {
+                channelStr = shell.useDataMediaRoot() ? "Root (/data/media/0 底层通道)" : "Root 通道";
+            } else if (shell.isShizukuGranted()) {
+                channelStr = "Shizuku 已授权 (UID=" + shell.getShizukuUid() + ")";
+            } else if (shell.isShizukuBinderReady()) {
+                channelStr = "Shizuku 已运行（请点击上方「授权 Shizuku」）";
+            } else if (Build.VERSION.SDK_INT >= 30) {
+                channelStr = "受限（Android " + Build.VERSION.RELEASE + " 无 Root/Shizuku，已锁定防误删）";
+            } else {
+                channelStr = storageOk ? "Android 10 直写模式" : "需授予存储权限";
+            }
+
+            StringBuilder sb = new StringBuilder();
+            sb.append("• 系统：Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+            sb.append("• 游戏安装：").append(ver != null
+                    ? ("已安装 " + ver + " [" + (isMod ? "修改版·可覆盖更新" : "官方原版") + ", UID=" + uid + "]")
+                    : "未安装").append("\n");
+            if (blocked) {
+                sb.append("• 游戏数据目录：需先激活并授权 Shizuku 方可读写 Android/data\n");
+            } else {
+                sb.append("• 游戏数据目录：").append(dataExists ? (hashesExists ? "存在（hashes.csv 正常）" : "存在（未检测到 hashes.csv）") : "不存在").append("\n");
+                sb.append("• 数据备份目录：").append(bakExists ? "已备份（" + GameDataManager.BACKUP_DIR_NAME + "）" : "未备份").append("\n");
+            }
+            sb.append("• 权限通道：").append(channelStr);
+
+            final String text = sb.toString();
+            final String shizukuLabel = shell.isShizukuGranted() ? "Shizuku 已授权" : (shell.isShizukuBinderReady() ? "授权 Shizuku" : "启动 Shizuku");
+            final String permLabel = (storageOk && installOk) ? "存储/安装已就绪" : "存储/安装权限";
+            runOnUiThread(() -> {
+                tvStatus.setText(text);
+                btnShizukuPerm.setText(shizukuLabel);
+                btnGrantPerm.setText(permLabel);
+            });
+        });
+    }
+
+    private boolean hasStoragePermission() {
+        if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void requestShizukuPermission() {
-        updateShizukuState();
-        if (!shizukuBinderReady) {
-            appendLog("未检测到运行中的 Shizuku 服务。请先安装并打开 Shizuku（在开发者选项中通过「无线调试」激活），激活后再返回点击「授权 Shizuku」。");
+        shell.updateShizukuState();
+        if (!shell.isShizukuBinderReady()) {
+            appendLog("未检测到运行中的 Shizuku 服务。请先安装并打开 Shizuku（无线调试激活）后再授权。");
             Toast.makeText(this, "请先打开并激活 Shizuku", Toast.LENGTH_LONG).show();
             try {
                 Intent launch = getPackageManager().getLaunchIntentForPackage("moe.shizuku.privileged.api");
@@ -451,207 +703,43 @@ public class MainActivity extends Activity {
             } catch (Exception ignored) {}
             return;
         }
-        if (shizukuGranted) {
-            Toast.makeText(this, "Shizuku 已授权 (UID=" + shizukuUid + ")", Toast.LENGTH_SHORT).show();
-            refreshStatus();
+        if (shell.isShizukuGranted()) {
+            Toast.makeText(this, "Shizuku 已授权 (UID=" + shell.getShizukuUid() + ")", Toast.LENGTH_SHORT).show();
+            refreshStatusAsync();
             return;
         }
-        try {
-            Shizuku.requestPermission(REQ_SHIZUKU_PERM);
-        } catch (Throwable e) {
+        try { Shizuku.requestPermission(REQ_SHIZUKU_PERM); } catch (Throwable e) {
             appendLog("请求 Shizuku 授权失败：" + e.getMessage());
         }
-    }
-
-    private boolean hasStoragePermission() {
-        if (Build.VERSION.SDK_INT >= 30) {
-            return Environment.isExternalStorageManager();
-        }
-        return checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
     private void requestAllPermissions() {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             try {
-                Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(i);
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
                 appendLog("请在系统页面开启「所有文件访问权限」后返回。");
                 return;
             } catch (Exception e) {
-                try {
-                    startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
-                    return;
-                } catch (Exception ignored) {}
+                try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); return; } catch (Exception ignored) {}
             }
         } else if (Build.VERSION.SDK_INT < 30 && !hasStoragePermission()) {
-            requestPermissions(new String[]{
-                    Manifest.permission.READ_EXTERNAL_STORAGE,
-                    Manifest.permission.WRITE_EXTERNAL_STORAGE
-            }, REQ_STORAGE_PERM);
+            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_STORAGE_PERM);
             return;
         }
         if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(i);
+            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
             appendLog("请在系统页面允许「安装未知应用」后返回。");
             return;
         }
         Toast.makeText(this, "存储与安装权限已就绪", Toast.LENGTH_SHORT).show();
-        refreshStatus();
-    }
-
-    private File getFuseAndroidDataDir() {
-        return new File(Environment.getExternalStorageDirectory(), "Android/data");
-    }
-
-    private String getEffectiveAndroidDataPath() {
-        if ((hasRoot || isShizukuRoot()) && useDataMediaRoot) {
-            return ROOT_ANDROID_DATA;
-        }
-        return getFuseAndroidDataDir().getAbsolutePath();
-    }
-
-    private String getEffectiveTargetPath() {
-        return getEffectiveAndroidDataPath() + "/" + TARGET_PKG;
-    }
-
-    private String getEffectiveBackupPath() {
-        return getEffectiveAndroidDataPath() + "/" + BACKUP_DIR_NAME;
-    }
-
-    // Unified privileged command runner: Root su -> Shizuku shell
-    private String runPrivCmd(String cmd) {
-        if (hasRoot) return runDirectSu(cmd);
-        if (shizukuGranted) return runShizukuCmd(cmd);
-        return "";
-    }
-
-    private String runDirectSu(String cmd) {
-        StringBuilder sb = new StringBuilder();
-        try {
-            Process p = Runtime.getRuntime().exec(new String[]{"su", "-c", cmd});
-            try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                String line;
-                while ((line = br.readLine()) != null) sb.append(line).append("\n");
-            }
-            p.waitFor();
-        } catch (Exception ignored) {}
-        return sb.toString();
-    }
-
-    private String runShizukuCmd(String cmd) {
-        StringBuilder sb = new StringBuilder();
-        try {
-            Method m = Shizuku.class.getDeclaredMethod("newProcess", String[].class, String[].class, String.class);
-            m.setAccessible(true);
-            Process p = (Process) m.invoke(null, new String[]{"sh", "-c", cmd}, null, null);
-            if (p != null) {
-                try (BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line).append("\n");
-                }
-                p.waitFor();
-            }
-        } catch (Throwable e) {
-            sb.append("SHIZUKU_ERR: ").append(e.getMessage());
-        }
-        return sb.toString();
-    }
-
-    private boolean pathIsDir(String path) {
-        if (hasPrivShell()) {
-            return runPrivCmd("[ -d \"" + path + "\" ] && echo YES || echo NO").trim().equals("YES");
-        }
-        File f = new File(path);
-        return f.exists() && f.isDirectory();
-    }
-
-    private boolean pathIsFileNonEmpty(String path) {
-        if (hasPrivShell()) {
-            return runPrivCmd("[ -s \"" + path + "\" ] && echo YES || echo NO").trim().equals("YES");
-        }
-        File f = new File(path);
-        return f.exists() && f.isFile() && f.length() > 0;
-    }
-
-    private String getInstalledGameVersion() {
-        try {
-            PackageInfo pi = getPackageManager().getPackageInfo(TARGET_PKG, 0);
-            return pi.versionName + " (code " + pi.versionCode + ")";
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private void refreshStatus() {
-        String ver = getInstalledGameVersion();
-        int uid = getTargetAppUid();
-        String targetPath = getEffectiveTargetPath();
-        String bakPath = getEffectiveBackupPath();
-        boolean blocked = isAndroid11Blocked();
-        boolean dataExists = !blocked && pathIsDir(targetPath);
-        boolean hashesExists = !blocked && pathIsFileNonEmpty(targetPath + "/files/hashes.csv");
-        boolean bakExists = !blocked && pathIsDir(bakPath);
-        boolean storageOk = hasStoragePermission();
-        boolean installOk = Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls();
-
-        String channelStr;
-        if (hasRoot) {
-            channelStr = useDataMediaRoot ? "Root (/data/media/0 底层通道)" : "Root 通道";
-        } else if (shizukuGranted) {
-            channelStr = "Shizuku 已授权 (UID=" + shizukuUid + ")";
-        } else if (shizukuBinderReady) {
-            channelStr = "Shizuku 已运行（请点击上方「授权 Shizuku」）";
-        } else if (Build.VERSION.SDK_INT >= 30) {
-            channelStr = "受限（Android " + Build.VERSION.RELEASE + " 无 Root/Shizuku，已锁定防误删）";
-        } else {
-            channelStr = storageOk ? "Android 10 直写模式" : "需授予存储权限";
-        }
-
-        StringBuilder sb = new StringBuilder();
-        sb.append("• 系统：Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
-        sb.append("• 游戏安装：").append(ver != null ? ("已安装 " + ver + " [UID=" + uid + "]") : "未安装").append("\n");
-        if (blocked) {
-            sb.append("• 游戏数据目录：需先激活并授权 Shizuku 方可读写 Android/data\n");
-        } else {
-            sb.append("• 游戏数据目录：").append(dataExists ? (hashesExists ? "存在（hashes.csv 正常）" : "存在（未检测到 hashes.csv）") : "不存在").append("\n");
-            sb.append("• 数据备份目录：").append(bakExists ? "已备份（" + BACKUP_DIR_NAME + "）" : "未备份").append("\n");
-        }
-        sb.append("• 权限通道：").append(channelStr);
-        tvStatus.setText(sb.toString());
-
-        btnShizukuPerm.setText(shizukuGranted ? "Shizuku 已授权" : (shizukuBinderReady ? "授权 Shizuku" : "启动 Shizuku"));
-        btnGrantPerm.setText((storageOk && installOk) ? "存储/安装已就绪" : "存储/安装权限");
-    }
-
-    private void updateOverlaySourceText() {
-        if (customOverlayTreeUri == null) {
-            tvOverlaySource.setText("当前来源：内置差异包（16 个文件，无需额外下载）");
-            tvOverlaySource.setTextColor(0xFF93E5AB);
-        } else {
-            tvOverlaySource.setText("当前来源：自定义差异文件夹 [" + customOverlayLabel + "]");
-            tvOverlaySource.setTextColor(0xFFFDE68A);
-        }
-    }
-
-    private void pickCustomOverlayFolder() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        try {
-            startActivityForResult(i, REQ_PICK_OVERLAY_DIR);
-        } catch (Exception e) {
-            appendLog("打开文件夹选择器失败：" + e.getMessage());
-        }
+        refreshStatusAsync();
     }
 
     private boolean guardAndroid11Access(String actionName) {
-        updateShizukuState();
-        if (isAndroid11Blocked()) {
-            appendLog("【安全拦截】" + actionName + " 已中止：当前设备为未 Root 的 Android " + Build.VERSION.RELEASE +
-                    "，普通存储权限无法读写 Android/data。请先打开 Shizuku（无线调试激活）并点击「授权 Shizuku」，或改用配套电脑端一键 ADB 脚本！");
-            Toast.makeText(this, "请先激活并授权 Shizuku！", Toast.LENGTH_LONG).show();
+        shell.updateShizukuState();
+        if (shell.isAndroid11Blocked()) {
+            appendLog("【安全拦截】" + actionName + " 已中止：未 Root 的 Android " + Build.VERSION.RELEASE + " 请先激活并授权 Shizuku！");
+            runOnUiThread(() -> Toast.makeText(this, "请先激活并授权 Shizuku！", Toast.LENGTH_LONG).show());
             return false;
         }
         return true;
@@ -659,317 +747,120 @@ public class MainActivity extends Activity {
 
     private void runStep1Backup() {
         if (busy) return;
-        if (!guardAndroid11Access("步骤 1 备份")) return;
-        if (!hasPrivShell() && !hasStoragePermission()) {
-            requestAllPermissions();
-            return;
-        }
+        if (!shell.hasPrivShell() && !hasStoragePermission()) { requestAllPermissions(); return; }
         setBusy(true);
         executor.execute(() -> {
             try {
-                String srcPath = getEffectiveTargetPath();
-                String bakPath = getEffectiveBackupPath();
-                if (pathIsDir(bakPath)) {
-                    boolean bakHasHashes = pathIsFileNonEmpty(bakPath + "/files/hashes.csv");
+                if (!guardAndroid11Access("步骤 1 备份")) return;
+                String srcPath = dataMgr.getTargetPath();
+                String bakPath = dataMgr.getBackupPath();
+                if (shell.pathIsDir(bakPath)) {
+                    boolean bakHasHashes = shell.pathIsFileNonEmpty(bakPath + "/files/hashes.csv");
                     appendLog("检测到备份目录已存在（hashes.csv=" + (bakHasHashes ? "存在" : "缺失") + "），可直接进入步骤 2。");
                     return;
                 }
-                if (!pathIsDir(srcPath)) {
-                    appendLog("未找到现有游戏数据目录（" + srcPath + "）。若本机未下载旧数据，可直接跳到步骤 3。");
+                if (!shell.pathIsDir(srcPath)) {
+                    appendLog("未找到现有游戏数据目录，若本机未下载旧数据可直接跳到步骤 3。");
                     return;
                 }
-                if (!pathIsFileNonEmpty(srcPath + "/files/hashes.csv")) {
-                    appendLog("警告：原目录中未检测到 files/hashes.csv，已暂停自动备份，请先点「生成检测报告」确认数据位置。");
+                if (!shell.pathIsFileNonEmpty(srcPath + "/files/hashes.csv")) {
+                    appendLog("警告：原目录未检测到 files/hashes.csv，已暂停自动备份，请先点「生成检测报告」。");
                     return;
                 }
                 boolean ok;
-                if (hasPrivShell()) {
-                    String cmd = "mv \"" + srcPath + "\" \"" + bakPath + "\" && [ -s \"" + bakPath + "/files/hashes.csv\" ] && [ ! -d \"" + srcPath + "\" ] && echo OK || echo FAIL";
-                    ok = runPrivCmd(cmd).trim().endsWith("OK");
+                if (shell.hasPrivShell()) {
+                    String cmd = "mv " + IoUtils.shQuote(srcPath) + " " + IoUtils.shQuote(bakPath)
+                            + " && [ -s " + IoUtils.shQuote(bakPath + "/files/hashes.csv") + " ] && [ ! -d " + IoUtils.shQuote(srcPath) + " ] && echo OK || echo FAIL";
+                    ok = shell.runPrivCmd(cmd, 30).trim().endsWith("OK");
                 } else {
                     ok = new File(srcPath).renameTo(new File(bakPath));
                 }
-                if (ok && pathIsFileNonEmpty(bakPath + "/files/hashes.csv") && !pathIsDir(srcPath)) {
-                    appendLog("步骤 1 完成！数据已安全平移至 " + BACKUP_DIR_NAME + "（hashes.csv 已核验），现在可执行步骤 2 卸载旧版。");
-                } else {
-                    appendLog("步骤 1 失败：无法平移数据目录，请点击「生成检测报告」排查。");
-                }
+                if (ok) appendLog("步骤 1 完成！数据已平移至 " + GameDataManager.BACKUP_DIR_NAME + "，现在可执行步骤 2 卸载旧版。");
+                else appendLog("步骤 1 失败：无法平移数据目录。");
             } catch (Exception e) {
                 appendLog("步骤 1 异常：" + e.getMessage());
             } finally {
                 setBusy(false);
-                runOnUiThread(this::refreshStatus);
+                refreshStatusAsync();
             }
         });
     }
 
     private void runStep2Uninstall() {
         if (busy) return;
-        if (!guardAndroid11Access("步骤 2 卸载")) return;
-        if (getInstalledGameVersion() == null) {
-            appendLog("当前未安装碧蓝航线，可直接进入步骤 3 安装修改版 APK。");
-            refreshStatus();
-            return;
-        }
-        String srcPath = getEffectiveTargetPath();
-        String bakPath = getEffectiveBackupPath();
-        if (pathIsDir(srcPath) && !pathIsDir(bakPath)) {
-            appendLog("【安全拦截】检测到游戏数据仍在原目录且尚未备份！请先执行「步骤 1」平移数据，避免卸载时丢失 17GB 数据。");
-            Toast.makeText(this, "请先执行步骤 1 备份数据", Toast.LENGTH_LONG).show();
-            return;
-        }
-        appendLog("正在唤起系统卸载旧版碧蓝航线...");
-        Intent i = new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + TARGET_PKG));
-        startActivityForResult(i, REQ_UNINSTALL);
-    }
-
-    private void pickApkAndInstall() {
-        if (busy) return;
-        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
-            requestAllPermissions();
-            return;
-        }
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
-        i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
-                "application/vnd.android.package-archive", "application/octet-stream", "*/*"
-        });
-        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        try {
-            startActivityForResult(i, REQ_PICK_APK);
-        } catch (Exception e) {
-            appendLog("打开 APK 选择器失败：" + e.getMessage());
-        }
-    }
-
-    private void launchApkInstaller(Uri uri, String displayName) {
         setBusy(true);
         executor.execute(() -> {
             try {
-                boolean directTried = false;
-                try {
-                    Intent direct = new Intent(Intent.ACTION_VIEW);
-                    direct.setDataAndType(uri, "application/vnd.android.package-archive");
-                    direct.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(direct);
-                    directTried = true;
-                    appendLog("已唤起系统安装器安装：" + displayName + "。安装完成后请勿先点打开，直接返回本助手执行步骤 4！");
-                } catch (Exception e) {
-                    appendLog("直接唤起安装器受限，正在缓存 APK 后调用内置安装通道...");
-                }
-
-                if (!directTried) {
-                    File cacheDir = getExternalCacheDir();
-                    if (cacheDir == null) cacheDir = getCacheDir();
-                    File outApk = new File(cacheDir, "selected_install.apk");
-                    try (InputStream in = getContentResolver().openInputStream(uri);
-                         OutputStream out = new FileOutputStream(outApk)) {
-                        if (in == null) throw new Exception("无法读取所选 APK");
-                        byte[] buf = new byte[256 * 1024];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                    }
-                    Uri contentUri = ApkFileProvider.uriForCacheFile(outApk.getName());
-                    Intent install = new Intent(Intent.ACTION_VIEW);
-                    install.setDataAndType(contentUri, "application/vnd.android.package-archive");
-                    install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(install);
-                    appendLog("已通过缓存通道唤起安装器，安装完成后请返回本助手执行步骤 4！");
-                }
-            } catch (Exception e) {
-                appendLog("安装唤起失败：" + e.getMessage());
-            } finally {
-                setBusy(false);
-            }
-        });
-    }
-
-    private String detectTargetGidPriv(String targetPath) {
-        String g = runPrivCmd("stat -c '%g' \"" + targetPath + "\" 2>/dev/null").trim();
-        if (g.matches("\\d+") && !g.equals("0")) return g;
-        String gParent = runPrivCmd("stat -c '%g' \"" + getEffectiveAndroidDataPath() + "\" 2>/dev/null").trim();
-        if (gParent.matches("\\d+") && !gParent.equals("0")) return gParent;
-        return "1078";
-    }
-
-    private boolean fixOwnershipIfRoot(String targetPath) {
-        if (!hasRoot && !isShizukuRoot()) return true;
-        int uid = getTargetAppUid();
-        if (uid <= 0) {
-            appendLog("无法获取 " + TARGET_PKG + " 的 UID（请确认已安装游戏）。");
-            return false;
-        }
-        String gid = detectTargetGidPriv(targetPath);
-        String cmd = "chown -R " + uid + ":" + gid + " \"" + targetPath + "\" && " +
-                "chmod -R u+rwX,g+rwX \"" + targetPath + "\" && " +
-                "(command -v restorecon >/dev/null 2>&1 && restorecon -RF \"" + targetPath + "\" || true) && echo OK || echo FAIL";
-        String out = runPrivCmd(cmd).trim();
-        if (out.endsWith("OK")) {
-            appendLog("已修正底层目录属主与权限：" + targetPath + " -> " + uid + ":" + gid);
-            return true;
-        }
-        appendLog("修正目录属主失败（" + uid + ":" + gid + "）：" + out);
-        return false;
-    }
-
-    private void runFixOwnershipOnly() {
-        if (busy) return;
-        if (!guardAndroid11Access("修复目录属主/嵌套")) return;
-        if (!hasPrivShell()) {
-            appendLog("该功能需要 Root 或 Shizuku 权限。");
-            return;
-        }
-        setBusy(true);
-        executor.execute(() -> {
-            try {
-                String targetPath = getEffectiveTargetPath();
-                String bakPath = getEffectiveBackupPath();
-                String nestedBak = targetPath + "/" + BACKUP_DIR_NAME;
-                if (pathIsDir(nestedBak) && !pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
-                    appendLog("检测到嵌套备份目录，正在自动展平修复...");
-                    runPrivCmd("cp -af \"" + nestedBak + "/.\" \"" + targetPath + "/\" && rm -rf \"" + nestedBak + "\"");
-                }
-                if (pathIsDir(bakPath) && !pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
-                    appendLog("检测到未迁回的备份目录，正在迁回...");
-                    runPrivCmd("rm -rf \"" + targetPath + "\" && mv \"" + bakPath + "\" \"" + targetPath + "\"");
-                }
-                if (hasRoot || isShizukuRoot()) {
-                    fixOwnershipIfRoot(targetPath);
-                } else {
-                    appendLog("当前为 Shizuku shell(UID=2000) 通道，已检查目录结构与嵌套修复完成。");
-                }
-                verifyRestoredDataLog(targetPath);
-            } finally {
-                setBusy(false);
-                runOnUiThread(this::refreshStatus);
-            }
-        });
-    }
-
-    // No-reinstall loading-freeze repair: writes REQ-1 manifest + loginbg + cpk files only
-    private void runFixLoadingOnly() {
-        if (busy) return;
-        if (!guardAndroid11Access("修复卡 Loading")) return;
-        if (!hasPrivShell() && !hasStoragePermission()) {
-            requestAllPermissions();
-            return;
-        }
-        setBusy(true);
-        executor.execute(() -> {
-            try {
-                String targetPath = getEffectiveTargetPath();
-                String destAbPath = targetPath + "/files/AssetBundles";
-                if (!pathIsDir(destAbPath)) {
-                    appendLog("未找到 " + destAbPath + "，请先确认游戏数据已就位或已执行步骤 4。");
+                if (!guardAndroid11Access("步骤 2 卸载")) return;
+                if (dataMgr.getInstalledVersion() == null) {
+                    appendLog("当前未安装碧蓝航线，可直接进入步骤 3。");
                     return;
                 }
-                File stageDir = new File(getExternalCacheDir() != null ? getExternalCacheDir() : getCacheDir(), "unfreeze_stage");
-                deleteRecursive(stageDir);
-                stageDir.mkdirs();
-
-                String[] req1Files = new String[]{
-                        "dependencies_patched",
-                        "dependencies_patched.meta",
-                        "effect/loginbgjp_261119",
-                        "originsource/cpk/loginmv20261119.cpk",
-                        "originsource/cpk/loginloop20261119.cpk"
-                };
-                byte[] buf = new byte[128 * 1024];
-                for (String rel : req1Files) {
-                    File outF = new File(stageDir, rel);
-                    File parent = outF.getParentFile();
-                    if (parent != null && !parent.exists()) parent.mkdirs();
-                    try (InputStream in = getAssets().open("overlay/" + rel);
-                         OutputStream out = new FileOutputStream(outF)) {
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                    }
+                if (shell.pathIsDir(dataMgr.getTargetPath()) && !shell.pathIsDir(dataMgr.getBackupPath())) {
+                    appendLog("【安全拦截】游戏数据仍在原目录且未备份！请先执行步骤 1。");
+                    runOnUiThread(() -> Toast.makeText(this, "请先执行步骤 1 备份数据", Toast.LENGTH_LONG).show());
+                    return;
                 }
-
-                // Copy staged REQ-1 files into files/AssetBundles without touching original dependencies/hashes.csv
-                if (hasPrivShell()) {
-                    String cmd = "cp -af \"" + stageDir.getAbsolutePath() + "/.\" \"" + destAbPath + "/\" && echo OK || echo FAIL";
-                    String out = runPrivCmd(cmd).trim();
-                    if (!out.endsWith("OK")) {
-                        appendLog("免重装修复卡 Loading 写入失败：" + out);
-                        return;
-                    }
-                    if (hasRoot || isShizukuRoot()) {
-                        fixOwnershipIfRoot(targetPath);
-                    }
-                } else {
-                    copyDirectory(stageDir, new File(destAbPath));
-                }
-                deleteRecursive(stageDir);
-
-                // Check disk dependencies size vs 6671735
-                String depSizeStr = hasPrivShell()
-                        ? runPrivCmd("stat -c '%s' \"" + destAbPath + "/dependencies\" 2>/dev/null").trim()
-                        : String.valueOf(new File(destAbPath, "dependencies").length());
-                appendLog("免重装修复卡 Loading 完成！已补齐 dependencies_patched、loginbgjp_261119 及动态登录视频（未改动原版 dependencies，当前原版 dependencies=" + depSizeStr + " B）。");
-                if (!depSizeStr.equals("6671735") && !depSizeStr.isEmpty() && !depSizeStr.equals("0")) {
-                    appendLog("提示：检测到官方热更已更新 dependencies 大小（" + depSizeStr + " != 6671735），新版游戏会自动安全回退默认登录图且不会卡 Loading。");
-                }
-                verifyRestoredDataLog(targetPath);
-                runOnUiThread(() -> Toast.makeText(this, "卡 Loading 修复完成，可直接启动游戏！", Toast.LENGTH_LONG).show());
-            } catch (Exception e) {
-                appendLog("修复卡 Loading 异常：" + e.getMessage());
+                appendLog("正在唤起系统卸载旧版碧蓝航线...");
+                runOnUiThread(() -> startActivityForResult(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + GameDataManager.TARGET_PKG)), REQ_UNINSTALL));
             } finally {
                 setBusy(false);
-                runOnUiThread(this::refreshStatus);
             }
         });
     }
 
     private void runStep4RestoreAndApply(final boolean doRestore) {
         if (busy) return;
-        if (!guardAndroid11Access("步骤 4 恢复与写入")) return;
-        if (!hasPrivShell() && !hasStoragePermission()) {
-            requestAllPermissions();
-            return;
-        }
-        if (getInstalledGameVersion() == null) {
-            appendLog("尚未检测到已安装的碧蓝航线，请先完成步骤 3 安装修改版 APK。");
-            Toast.makeText(this, "请先安装新版游戏 APK", Toast.LENGTH_LONG).show();
+        if (!shell.hasPrivShell() && !hasStoragePermission()) { requestAllPermissions(); return; }
+        if (dataMgr.getInstalledVersion() == null) {
+            appendLog("尚未检测到已安装的碧蓝航线，请先安装修改版 APK。");
             return;
         }
         setBusy(true);
         executor.execute(() -> {
             try {
-                String targetPath = getEffectiveTargetPath();
-                String bakPath = getEffectiveBackupPath();
-                String detectedGid = (hasRoot || isShizukuRoot()) ? detectTargetGidPriv(targetPath) : "1078";
+                if (!guardAndroid11Access("步骤 4 恢复与写入")) return;
+                String targetPath = dataMgr.getTargetPath();
+                String bakPath = dataMgr.getBackupPath();
+                String detectedGid = (shell.hasRoot() || shell.isShizukuRoot()) ? shell.detectTargetGid(targetPath) : "1078";
 
-                if (doRestore && pathIsDir(bakPath)) {
-                    appendLog("正在将备份数据迁回 " + targetPath + " ...");
+                if (doRestore && shell.pathIsDir(bakPath)) {
+                    appendLog("正在迁回备份数据至 " + targetPath + " ...");
                     boolean restored;
-                    if (hasPrivShell()) {
-                        String cmd = "rm -rf \"" + targetPath + "\" && mv \"" + bakPath + "\" \"" + targetPath + "\" && [ -s \"" + targetPath + "/files/hashes.csv\" ] && echo OK || echo FAIL";
-                        restored = runPrivCmd(cmd).trim().endsWith("OK");
+                    if (shell.hasPrivShell()) {
+                        String cmd = "rm -rf " + IoUtils.shQuote(targetPath) + " && mv " + IoUtils.shQuote(bakPath) + " " + IoUtils.shQuote(targetPath)
+                                + " && [ -s " + IoUtils.shQuote(targetPath + "/files/hashes.csv") + " ] && echo OK || echo FAIL";
+                        restored = shell.runPrivCmd(cmd, 30).trim().endsWith("OK");
                     } else {
-                        File target = new File(targetPath);
-                        File bak = new File(bakPath);
-                        if (target.exists()) deleteRecursive(target);
-                        restored = bak.renameTo(target);
+                        File t = new File(targetPath);
+                        if (t.exists()) IoUtils.deleteRecursive(t);
+                        restored = new File(bakPath).renameTo(t);
                     }
                     if (!restored) {
-                        appendLog("迁回备份数据失败！请点「生成检测报告」查看具体原因，切勿删除 " + BACKUP_DIR_NAME + "。");
+                        appendLog("迁回备份数据失败！请勿删除 " + GameDataManager.BACKUP_DIR_NAME + "。");
                         return;
                     }
                     appendLog("数据迁回完成！");
                 }
 
-                // Stage overlay files to our app's external cache dir (readable by both Root & Shizuku shell uid=2000!)
-                File extCache = getExternalCacheDir();
-                if (extCache == null) extCache = getCacheDir();
+                File extCache = getExternalCacheDir() != null ? getExternalCacheDir() : getCacheDir();
                 File stageDir = new File(extCache, "overlay_stage");
-                deleteRecursive(stageDir);
+                IoUtils.deleteRecursive(stageDir);
                 stageDir.mkdirs();
 
-                int stagedCount = (customOverlayTreeUri == null)
-                        ? stageBuiltInOverlay(stageDir)
-                        : stageCustomOverlayTree(customOverlayTreeUri, stageDir);
+                int stagedCount;
+                if (customOverlayTreeUri != null) {
+                    stagedCount = dataMgr.stageCustomOverlayTree(customOverlayTreeUri, stageDir);
+                    appendLog("已从自定义文件夹读取 " + stagedCount + " 个差异文件。");
+                } else if (selectedRemotePack != null && selectedRemotePack.overlayAsset != null) {
+                    appendLog("正在准备仓库差异包 " + selectedRemotePack.tag + " ...");
+                    File ovZip = repoMgr.ensureAssetDownloaded(selectedRemotePack.tag, "overlay.zip", selectedRemotePack.overlayAsset, (d, t, st) -> {});
+                    stagedCount = dataMgr.stageZipOverlay(ovZip, stageDir);
+                    appendLog("已从仓库差异包 " + selectedRemotePack.tag + " 解压 " + stagedCount + " 个文件。");
+                } else {
+                    stagedCount = dataMgr.stageBuiltInOverlay(stageDir);
+                    appendLog("已准备离线内置差异包（" + stagedCount + " 个文件）。");
+                }
 
                 if (stagedCount <= 0) {
                     appendLog("差异来源中没有可写入的文件，已中止。");
@@ -977,56 +868,68 @@ public class MainActivity extends Activity {
                 }
 
                 String destAbPath = targetPath + "/files/AssetBundles";
-                appendLog("正在写入 " + stagedCount + " 个差异文件至 AssetBundles...");
-
-                if (hasPrivShell()) {
+                if (shell.hasPrivShell()) {
                     StringBuilder cmd = new StringBuilder();
-                    cmd.append("mkdir -p \"").append(destAbPath).append("\" && ");
-                    cmd.append("cp -af \"").append(stageDir.getAbsolutePath()).append("/.\" \"").append(destAbPath).append("/\"");
-                    if (hasRoot || isShizukuRoot()) {
-                        int uid = getTargetAppUid();
+                    cmd.append("mkdir -p ").append(IoUtils.shQuote(destAbPath)).append(" && ");
+                    cmd.append("cp -af ").append(IoUtils.shQuote(stageDir.getAbsolutePath() + "/.")).append(" ").append(IoUtils.shQuote(destAbPath + "/"));
+                    if (shell.hasRoot() || shell.isShizukuRoot()) {
+                        int uid = dataMgr.getTargetAppUid();
                         if (uid > 0) {
-                            cmd.append(" && chown -R ").append(uid).append(":").append(detectedGid).append(" \"").append(targetPath).append("\"");
-                            cmd.append(" && chmod -R u+rwX,g+rwX \"").append(targetPath).append("\"");
-                            cmd.append(" && (command -v restorecon >/dev/null 2>&1 && restorecon -RF \"").append(targetPath).append("\" || true)");
+                            String qt = IoUtils.shQuote(targetPath);
+                            cmd.append(" && chown -R ").append(uid).append(":").append(detectedGid).append(" ").append(qt);
+                            cmd.append(" && chmod -R u+rwX,g+rwX ").append(qt);
+                            cmd.append(" && (command -v restorecon >/dev/null 2>&1 && restorecon -RF ").append(qt).append(" || true)");
                         }
                     }
                     cmd.append(" && echo OK || echo FAIL");
-                    String out = runPrivCmd(cmd.toString());
-                    if (!out.trim().endsWith("OK")) {
+                    String out = shell.runPrivCmd(cmd.toString(), 60).trim();
+                    if (!out.endsWith("OK")) {
                         appendLog("写入差异文件失败：" + out);
                         return;
                     }
-                    appendLog("已通过 " + (hasRoot ? "Root" : "Shizuku") + " 通道写入 " + stagedCount + " 个差异文件！");
+                    appendLog("已通过 " + (shell.hasRoot() ? "Root" : "Shizuku") + " 写入 " + stagedCount + " 个差异文件！");
                 } else {
-                    File destAbDir = new File(destAbPath);
-                    if (!destAbDir.exists()) destAbDir.mkdirs();
-                    int copied = copyDirectory(stageDir, destAbDir);
+                    int copied = IoUtils.copyDirectory(stageDir, new File(destAbPath), null);
                     appendLog("已写入 " + copied + " 个差异文件至游戏目录。");
                 }
 
-                deleteRecursive(stageDir);
-                verifyRestoredDataLog(targetPath);
-                appendLog("全部完成！现在可以点击「启动游戏」。");
+                IoUtils.deleteRecursive(stageDir);
+                appendLog(dataMgr.verifyRestoredSummary(targetPath));
+                appendLog("全部完成！现在可以直接启动游戏。");
                 runOnUiThread(() -> Toast.makeText(this, "替换完成，可直接启动游戏！", Toast.LENGTH_LONG).show());
             } catch (Exception e) {
                 appendLog("步骤 4 异常：" + e.getMessage());
             } finally {
                 setBusy(false);
-                runOnUiThread(this::refreshStatus);
+                refreshStatusAsync();
             }
         });
     }
 
-    private void verifyRestoredDataLog(String targetPath) {
-        boolean hasHashes = pathIsFileNonEmpty(targetPath + "/files/hashes.csv");
-        boolean hasVer = pathIsFileNonEmpty(targetPath + "/files/version.txt");
-        boolean hasDep = pathIsFileNonEmpty(targetPath + "/files/AssetBundles/dependencies");
-        boolean hasDepPatched = pathIsFileNonEmpty(targetPath + "/files/AssetBundles/dependencies_patched");
-        appendLog("核验结果：hashes.csv=" + (hasHashes ? "OK" : "缺失!") +
-                ", version.txt=" + (hasVer ? "OK" : "缺失!") +
-                ", dependencies=" + (hasDep ? "OK" : "缺失!") +
-                ", dependencies_patched=" + (hasDepPatched ? "OK" : "缺失!"));
+    private void runFixOwnershipOnly() {
+        if (busy) return;
+        setBusy(true);
+        executor.execute(() -> {
+            try {
+                if (!guardAndroid11Access("修复目录属主/嵌套")) return;
+                String targetPath = dataMgr.getTargetPath();
+                String bakPath = dataMgr.getBackupPath();
+                String nestedBak = targetPath + "/" + GameDataManager.BACKUP_DIR_NAME;
+                if (shell.pathIsDir(nestedBak) && !shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
+                    appendLog("检测到嵌套备份目录，正在展平修复...");
+                    shell.runPrivCmd("cp -af " + IoUtils.shQuote(nestedBak + "/.") + " " + IoUtils.shQuote(targetPath + "/") + " && rm -rf " + IoUtils.shQuote(nestedBak), 45);
+                }
+                if (shell.pathIsDir(bakPath) && !shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
+                    appendLog("检测到未迁回的备份目录，正在迁回...");
+                    shell.runPrivCmd("rm -rf " + IoUtils.shQuote(targetPath) + " && mv " + IoUtils.shQuote(bakPath) + " " + IoUtils.shQuote(targetPath), 30);
+                }
+                dataMgr.fixOwnershipIfRoot(targetPath, this::appendLog);
+                appendLog(dataMgr.verifyRestoredSummary(targetPath));
+            } finally {
+                setBusy(false);
+                refreshStatusAsync();
+            }
+        });
     }
 
     private void runDiagnosticReport() {
@@ -1034,85 +937,7 @@ public class MainActivity extends Activity {
         setBusy(true);
         executor.execute(() -> {
             try {
-                updateShizukuState();
-                StringBuilder r = new StringBuilder();
-                String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
-                r.append("===== 碧蓝航线换包助手诊断报告 (v").append(APP_VERSION).append(") =====\n");
-                r.append("时间: ").append(now).append("\n");
-                r.append("设备: ").append(Build.BRAND).append(" ").append(Build.MODEL)
-                 .append(" | Android ").append(Build.VERSION.RELEASE).append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
-                r.append("ABI: ").append(Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0 ? Build.SUPPORTED_ABIS[0] : "unknown").append("\n");
-                r.append("权限: hasRoot=").append(hasRoot)
-                 .append(", useDataMediaRoot=").append(useDataMediaRoot)
-                 .append(", shizukuReady=").append(shizukuBinderReady)
-                 .append(", shizukuGranted=").append(shizukuGranted)
-                 .append(", shizukuUid=").append(shizukuUid)
-                 .append(", MANAGE_EXT_STORAGE=").append(hasStoragePermission())
-                 .append("\n");
-
-                String ver = getInstalledGameVersion();
-                int appUid = getTargetAppUid();
-                r.append("游戏包(").append(TARGET_PKG).append("): ").append(ver != null ? ver : "未安装")
-                 .append(" | appUid=").append(appUid).append("\n");
-
-                List<String> issues = new ArrayList<>();
-                String targetPath = getEffectiveTargetPath();
-                String bakPath = getEffectiveBackupPath();
-
-                r.append("\n--- 目录状态 ---\n");
-                r.append("有效路径: ").append(targetPath).append("\n");
-
-                if (hasPrivShell()) {
-                    String statTarget = runPrivCmd("stat -c '%u:%g %a %n' \"" + targetPath + "\" \"" + targetPath + "/files\" \"" + targetPath + "/files/hashes.csv\" \"" + targetPath + "/files/AssetBundles\" 2>&1").trim();
-                    r.append("目录 stat:\n").append(statTarget).append("\n");
-
-                    if (hasRoot || isShizukuRoot()) {
-                        String dirUid = runPrivCmd("stat -c '%u' \"" + targetPath + "\" 2>/dev/null").trim();
-                        if (appUid > 0 && dirUid.matches("\\d+") && !dirUid.equals(String.valueOf(appUid))) {
-                            issues.add("目录属主 UID(" + dirUid + ") 与当前游戏 UID(" + appUid + ") 不一致 -> 点「修复目录属主/嵌套」即可修复！");
-                        }
-                    }
-
-                    String bakStat = runPrivCmd("[ -d \"" + bakPath + "\" ] && ls -ld \"" + bakPath + "\" || echo NONE").trim();
-                    r.append("备份目录: ").append(bakStat).append("\n");
-                    if (!bakStat.equals("NONE")) {
-                        issues.add("备份目录 " + BACKUP_DIR_NAME + " 仍存在（尚未迁回）！");
-                    }
-
-                    String duOut = runPrivCmd("du -sh \"" + targetPath + "\" \"" + targetPath + "/files/AssetBundles\" 2>/dev/null").trim();
-                    r.append("目录占用:\n").append(duOut).append("\n");
-
-                    String verTxt = runPrivCmd("cat \"" + targetPath + "/files/version.txt\" 2>/dev/null").trim();
-                    r.append("version.txt=[").append(verTxt).append("]\n");
-                    if (verTxt.isEmpty()) issues.add("files/version.txt 缺失或为空！");
-
-                    String hashesList = runPrivCmd("ls -la \"" + targetPath + "/files/\"hashes*.csv 2>&1").trim();
-                    r.append("\n--- 校验文件 ---\n").append(hashesList).append("\n");
-                    if (!pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
-                        issues.add("files/hashes.csv 缺失或为空（游戏会触发 17GB 完整下载）！");
-                    }
-
-                    String abInfo = runPrivCmd(
-                            "echo \"AssetBundles子项数=$(ls \"" + targetPath + "/files/AssetBundles\" 2>/dev/null | wc -l)\"; " +
-                            "echo \"gallerypic文件数=$(ls \"" + targetPath + "/files/AssetBundles/gallerypic\" 2>/dev/null | wc -l)\"; " +
-                            "ls -la \"" + targetPath + "/files/AssetBundles/dependencies\"* \"" + targetPath + "/files/AssetBundles/effect/loginbgjp_261119\" \"" + targetPath + "/files/AssetBundles/clutter/logo\" 2>&1; " +
-                            "echo \"meta=[$(cat \"" + targetPath + "/files/AssetBundles/dependencies_patched.meta\" 2>/dev/null)]\""
-                    ).trim();
-                    r.append("\n--- 关键 AssetBundles ---\n").append(abInfo).append("\n");
-                } else {
-                    issues.add("当前无 Root 且未授权 Shizuku，Android " + Build.VERSION.RELEASE + " 禁止普通应用访问 Android/data！请先激活并授权 Shizuku 后再点生成检测报告。");
-                }
-
-                StringBuilder finalReport = new StringBuilder();
-                finalReport.append("【自动诊断结论】\n");
-                if (issues.isEmpty()) {
-                    finalReport.append("• 目录、权限与关键校验文件状态正常。\n");
-                } else {
-                    for (String is : issues) finalReport.append("• [异常] ").append(is).append("\n");
-                }
-                finalReport.append("\n").append(r);
-                String reportStr = finalReport.toString();
-
+                String reportStr = dataMgr.buildDiagnosticReport(APP_VERSION, hasStoragePermission());
                 String savedPath = null;
                 try {
                     File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
@@ -1125,7 +950,6 @@ public class MainActivity extends Activity {
                         savedPath = outF.getAbsolutePath();
                     }
                 } catch (Exception ignored) {}
-
                 final String finalSaved = savedPath;
                 runOnUiThread(() -> {
                     try {
@@ -1144,139 +968,29 @@ public class MainActivity extends Activity {
         });
     }
 
-    private int stageBuiltInOverlay(File stageDir) throws Exception {
-        List<String> relPaths = new ArrayList<>();
-        try (InputStream is = getAssets().open("overlay_manifest.txt");
-             BufferedReader br = new BufferedReader(new InputStreamReader(is, "UTF-8"))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                line = line.trim();
-                if (!line.isEmpty() && !line.startsWith("#")) relPaths.add(line);
-            }
-        }
-        int count = 0;
-        byte[] buf = new byte[128 * 1024];
-        for (String rel : relPaths) {
-            File outFile = new File(stageDir, rel);
-            File parent = outFile.getParentFile();
-            if (parent != null && !parent.exists()) parent.mkdirs();
-            try (InputStream in = getAssets().open("overlay/" + rel);
-                 OutputStream out = new FileOutputStream(outFile)) {
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            }
-            count++;
-        }
-        appendLog("已准备内置差异包（" + count + " 个文件）。");
-        return count;
+    private void pickCustomOverlayFolder() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try { startActivityForResult(i, REQ_PICK_OVERLAY_DIR); } catch (Exception e) { appendLog("打开文件夹选择器失败：" + e.getMessage()); }
     }
 
-    private int stageCustomOverlayTree(Uri treeUri, File stageDir) throws Exception {
-        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
-        int count = copySafTreeRecursive(treeUri, rootDocId, "", stageDir);
-        File maybeAb = new File(stageDir, "AssetBundles");
-        if (maybeAb.exists() && maybeAb.isDirectory()) {
-            File[] children = stageDir.listFiles();
-            if (children != null && children.length == 1) {
-                File tmp = new File(stageDir.getParentFile(), "overlay_unwrap_tmp");
-                deleteRecursive(tmp);
-                maybeAb.renameTo(tmp);
-                deleteRecursive(stageDir);
-                tmp.renameTo(stageDir);
-            }
+    private void pickApkForAction(int reqCode) {
+        if (busy) return;
+        if (reqCode == REQ_PICK_APK_INSTALL && Build.VERSION.SDK_INT >= 26 && !shell.hasPrivShell() && !getPackageManager().canRequestPackageInstalls()) {
+            requestAllPermissions();
+            return;
         }
-        appendLog("已从自定义差异文件夹读取 " + count + " 个文件。");
-        return count;
-    }
-
-    private int copySafTreeRecursive(Uri treeUri, String parentDocId, String relPrefix, File stageDir) throws Exception {
-        int count = 0;
-        ContentResolver cr = getContentResolver();
-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
-        String[] proj = new String[]{
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
-        };
-        try (Cursor c = cr.query(childrenUri, proj, null, null, null)) {
-            if (c == null) return 0;
-            while (c.moveToNext()) {
-                String docId = c.getString(0);
-                String name = c.getString(1);
-                String mime = c.getString(2);
-                if (name == null || name.isEmpty()) continue;
-                String rel = relPrefix.isEmpty() ? name : (relPrefix + "/" + name);
-                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    count += copySafTreeRecursive(treeUri, docId, rel, stageDir);
-                } else {
-                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    File outFile = new File(stageDir, rel);
-                    File parent = outFile.getParentFile();
-                    if (parent != null && !parent.exists()) parent.mkdirs();
-                    try (InputStream in = cr.openInputStream(docUri);
-                         OutputStream out = new FileOutputStream(outFile)) {
-                        if (in != null) {
-                            byte[] buf = new byte[128 * 1024];
-                            int n;
-                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                            count++;
-                        }
-                    }
-                }
-            }
-        }
-        return count;
-    }
-
-    private int copyDirectory(File src, File dst) throws Exception {
-        int count = 0;
-        File[] files = src.listFiles();
-        if (files == null) return 0;
-        byte[] buf = new byte[128 * 1024];
-        for (File f : files) {
-            File outF = new File(dst, f.getName());
-            if (f.isDirectory()) {
-                if (!outF.exists()) outF.mkdirs();
-                count += copyDirectory(f, outF);
-            } else {
-                try (InputStream in = new FileInputStream(f);
-                     OutputStream out = new FileOutputStream(outF)) {
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                    count++;
-                }
-            }
-        }
-        return count;
-    }
-
-    private void deleteRecursive(File f) {
-        if (f == null || !f.exists()) return;
-        if (f.isDirectory()) {
-            File[] ch = f.listFiles();
-            if (ch != null) {
-                for (File c : ch) deleteRecursive(c);
-            }
-        }
-        f.delete();
-    }
-
-    private int getTargetAppUid() {
-        try {
-            ApplicationInfo ai = getPackageManager().getApplicationInfo(TARGET_PKG, 0);
-            return ai.uid;
-        } catch (Exception e) {
-            return -1;
-        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try { startActivityForResult(i, reqCode); } catch (Exception e) { appendLog("打开文件选择器失败：" + e.getMessage()); }
     }
 
     private void launchTargetGame() {
-        Intent launch = getPackageManager().getLaunchIntentForPackage(TARGET_PKG);
-        if (launch != null) {
-            startActivity(launch);
-        } else {
-            Toast.makeText(this, "未找到已安装的碧蓝航线", Toast.LENGTH_SHORT).show();
-        }
+        Intent launch = getPackageManager().getLaunchIntentForPackage(GameDataManager.TARGET_PKG);
+        if (launch != null) startActivity(launch);
+        else Toast.makeText(this, "未找到已安装的碧蓝航线", Toast.LENGTH_SHORT).show();
     }
 
     private String queryDisplayName(Uri uri) {
@@ -1292,24 +1006,40 @@ public class MainActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_PICK_OVERLAY_DIR && resultCode == RESULT_OK && data != null && data.getData() != null) {
             Uri uri = data.getData();
-            try {
-                getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (Exception ignored) {}
+            try { getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
             customOverlayTreeUri = uri;
             customOverlayLabel = uri.getLastPathSegment();
             updateOverlaySourceText();
             appendLog("已选择自定义差异文件夹：" + customOverlayLabel);
-        } else if (requestCode == REQ_PICK_APK && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            selectedApkUri = data.getData();
-            selectedApkName = queryDisplayName(selectedApkUri);
-            tvSelectedApk.setText("已选 APK：" + selectedApkName);
-            launchApkInstaller(selectedApkUri, selectedApkName);
+        } else if (requestCode == REQ_PICK_APK_INSTALL && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            Uri uri = data.getData();
+            String name = queryDisplayName(uri);
+            tvSelectedApk.setText("已选 APK：" + name);
+            setBusy(true);
+            executor.execute(() -> ApkInstaller.installApkUri(this, uri, name, new ApkInstaller.InstallCallback() {
+                @Override public void onLog(String msg) { appendLog(msg); }
+                @Override public void onDone(boolean success, String message) {
+                    appendLog(message);
+                    setBusy(false);
+                    refreshStatusAsync();
+                }
+            }));
+        } else if (requestCode == REQ_PICK_APK_REPACK && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            repackSrcUri = data.getData();
+            repackSrcName = queryDisplayName(repackSrcUri);
+            useInstalledBaseApk = false;
+            updateRepackSourceText();
+            appendLog("已选定本地打包源 APK：" + repackSrcName);
+        } else if (requestCode == REQ_PICK_JMBQ_ZIP && resultCode == RESULT_OK && data != null && data.getData() != null) {
+            localJmbqZipUri = data.getData();
+            localJmbqZipName = queryDisplayName(localJmbqZipUri);
+            tvJmbqSource.setText("JMBQ 来源：本地包 [" + localJmbqZipName + "]");
+            cbIncludeJmbq.setChecked(true);
+            appendLog("已选定本地 JMBQ 包：" + localJmbqZipName);
         } else if (requestCode == REQ_UNINSTALL) {
-            refreshStatus();
-            if (getInstalledGameVersion() == null) {
-                appendLog("步骤 2 完成！旧版已卸载，请继续执行步骤 3 选择并安装修改版 APK。");
-            } else {
-                appendLog("旧版尚未卸载完成，如需继续请重新点击步骤 2。");
+            refreshStatusAsync();
+            if (dataMgr.getInstalledVersion() == null) {
+                appendLog("步骤 2 完成！旧版已卸载，请继续执行步骤 3 安装修改版 APK。");
             }
         }
     }
