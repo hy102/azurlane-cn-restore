@@ -31,7 +31,8 @@ ANDROID_JAR = ANDROID_TOOLS / "android.jar"
 R8_JAR = ANDROID_TOOLS / "r8.jar"
 SHIZUKU_DIR = SDK_ROOT / "shizuku_libs"
 EXTRA_LIBS_DIR = SDK_ROOT / "libs"
-DEBUG_P12 = SDK_ROOT / "signing" / "debug_cert.p12"
+DEBUG_PK8 = SDK_ROOT / "signing" / "debug_key.pk8"
+DEBUG_DER = SDK_ROOT / "signing" / "debug_cert.der"
 
 # Pure-ASCII build dir for aapt2/uber-apk-signer compatibility on Windows
 BUILD_DIR = Path(tempfile.gettempdir()) / "al_swap_helper_v2_build"
@@ -49,7 +50,7 @@ def run(cmd, env=None):
 
 
 def main():
-    for req in (AAPT2, ANDROID_JAR, R8_JAR, DEBUG_P12, EXTRA_LIBS_DIR / "apksig.jar", EXTRA_LIBS_DIR / "smali_deps.jar"):
+    for req in (AAPT2, ANDROID_JAR, R8_JAR, DEBUG_PK8, DEBUG_DER, EXTRA_LIBS_DIR / "apksig.jar", EXTRA_LIBS_DIR / "smali_deps.jar"):
         if not req.exists():
             raise SystemExit(f"Missing build dependency: {req}")
 
@@ -77,8 +78,9 @@ def main():
     (assets_dir / "overlay_manifest.txt").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
     signing_dst = assets_dir / "signing"
     signing_dst.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(DEBUG_P12, signing_dst / "debug_cert.p12")
-    print(f"Staged {len(manifest_lines)} built-in overlay files + debug_cert.p12.")
+    shutil.copy2(DEBUG_PK8, signing_dst / "debug_key.pk8")
+    shutil.copy2(DEBUG_DER, signing_dst / "debug_cert.der")
+    print(f"Staged {len(manifest_lines)} built-in overlay files + debug_key.pk8/debug_cert.der.")
 
     # 2. Copy AndroidManifest.xml and Java sources to pure-ASCII dir
     manifest_ascii = BUILD_DIR / "AndroidManifest.xml"

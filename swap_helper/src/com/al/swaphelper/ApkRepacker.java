@@ -17,10 +17,11 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyStore;
+import java.security.KeyFactory;
 import java.security.PrivateKey;
-import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -400,22 +401,22 @@ public final class ApkRepacker {
     }
 
     private void signApkWithEmbeddedDebugCert(File unsignedApk, File signedApk) throws Exception {
-        KeyStore ks = KeyStore.getInstance("PKCS12");
-        try (InputStream in = ctx.getAssets().open("signing/debug_cert.p12")) {
-            ks.load(in, "android".toCharArray());
+        // Load raw PKCS#8 DER private key + X.509 DER cert directly (avoids Android 8-12 BouncyCastle PKCS12 MAC incompatibility)
+        ByteArrayOutputStream keyBuf = new ByteArrayOutputStream();
+        try (InputStream in = ctx.getAssets().open("signing/debug_key.pk8")) {
+            IoUtils.copyStream(in, keyBuf, new byte[4096]);
         }
-        String alias = "androiddebugkey";
-        PrivateKey privateKey = (PrivateKey) ks.getKey(alias, "android".toCharArray());
-        Certificate[] chain = ks.getCertificateChain(alias);
-        List<X509Certificate> certs = new ArrayList<>();
-        if (chain != null) {
-            for (Certificate c : chain) {
-                if (c instanceof X509Certificate) certs.add((X509Certificate) c);
-            }
+        PrivateKey privateKey = KeyFactory.getInstance("RSA")
+                .generatePrivate(new PKCS8EncodedKeySpec(keyBuf.toByteArray()));
+
+        X509Certificate cert;
+        try (InputStream in = ctx.getAssets().open("signing/debug_cert.der")) {
+            cert = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(in);
         }
-        if (privateKey == null || certs.isEmpty()) {
-            throw new IllegalStateException("无法加载内置签名证书 signing/debug_cert.p12");
+        if (privateKey == null || cert == null) {
+            throw new IllegalStateException("无法加载内置签名密钥 signing/debug_key.pk8");
         }
+        List<X509Certificate> certs = Collections.singletonList(cert);
         ApkSigner.SignerConfig signerConfig = new ApkSigner.SignerConfig.Builder("CERT", privateKey, certs).build();
         ApkSigner signer = new ApkSigner.Builder(Collections.singletonList(signerConfig))
                 .setInputApk(unsignedApk)

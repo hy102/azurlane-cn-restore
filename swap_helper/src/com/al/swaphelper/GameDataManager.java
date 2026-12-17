@@ -248,7 +248,7 @@ public final class GameDataManager {
                 "（注：dependencies_patched 会在启动游戏时按最新官方清单自动动态生成）";
     }
 
-    public String buildDiagnosticReport(String appVersion, boolean storageOk) {
+    public String buildDiagnosticReport(String appVersion, boolean storageOk, String recentLog) {
         shell.updateShizukuState();
         StringBuilder r = new StringBuilder();
         String now = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
@@ -305,6 +305,10 @@ public final class GameDataManager {
         if (issues.isEmpty()) out.append("• 目录、权限与关键校验文件状态正常。\n");
         else for (String is : issues) out.append("• [异常] ").append(is).append("\n");
         out.append("\n").append(r);
+        if (recentLog != null && !recentLog.trim().isEmpty()) {
+            String trimmed = recentLog.length() > 3000 ? recentLog.substring(recentLog.length() - 3000) : recentLog;
+            out.append("\n--- 最近执行日志 ---\n").append(trimmed).append("\n");
+        }
         return out.toString();
     }
 }

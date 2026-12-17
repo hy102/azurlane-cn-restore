@@ -43,7 +43,7 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.0.0";
+    private static final String APP_VERSION = "2.0.1";
     private static final String PREFS_NAME = "al_swap_helper_prefs";
     private static final String KEY_MIRROR = "custom_mirror";
     private static final String KEY_JMBQ_UNLOCKED = "jmbq_unlocked";
@@ -937,7 +937,7 @@ public class MainActivity extends Activity {
         setBusy(true);
         executor.execute(() -> {
             try {
-                String reportStr = dataMgr.buildDiagnosticReport(APP_VERSION, hasStoragePermission());
+                String reportStr = dataMgr.buildDiagnosticReport(APP_VERSION, hasStoragePermission(), logBuf.toString());
                 String savedPath = null;
                 try {
                     File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
