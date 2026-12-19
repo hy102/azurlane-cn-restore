@@ -1387,6 +1387,64 @@ static void ensure_proposeui_hooks(void *L) {
     g_lua_settop(L, top);
 }
 
+// =============================================================================
+// REQ-8: Ship Fashion Skin Preview (Clean Edition ONLY — auto-disabled if JMBQ is present)
+// Restores preview of delisted/hidden skins in ShipFashionView by bypassing
+// ShipSkinProxy:InForbiddenSkinListAndHide while keeping InForbiddenSkinListAndShow intact.
+// =============================================================================
+static bool is_jmbq_present() {
+    if (!g_asset_mgr) return false;
+    static constexpr const char *kArchs[] = {"arch/arm64_v8a", "arch/x86_64", "arch/x86"};
+    for (const char *p : kArchs) {
+        AAsset *a = AAssetManager_open(g_asset_mgr, p, AASSET_MODE_UNKNOWN);
+        if (a) {
+            AAsset_close(a);
+            return true;
+        }
+    }
+    return false;
+}
+
+static int c_hook_return_false(void *L) {
+    g_lua_pushboolean(L, 0);
+    return 1;
+}
+
+static void ensure_skin_preview_hook(void *L) {
+    static bool s_jmbq_logged = false;
+    if (is_jmbq_present()) {
+        if (!s_jmbq_logged) {
+            s_jmbq_logged = true;
+            LOGI("REQ-8: JMBQ detected (assets/arch present); skipping skin preview hook to avoid conflict");
+        }
+        return;
+    }
+    int top = g_lua_gettop(L);
+    g_lua_pushstring(L, "ShipSkinProxy");
+    g_lua_rawget(L, LUA_GLOBALSINDEX);
+    if (g_lua_type(L, -1) == LUA_TTABLE) {
+        int spIdx = g_lua_gettop(L);
+        g_lua_getfield(L, spIdx, "__al_fix_skinPreview");
+        if (g_lua_type(L, -1) == LUA_TNIL) {
+            lua_pop(L, 1);
+            g_lua_getfield(L, spIdx, "InForbiddenSkinListAndHide");
+            if (g_lua_type(L, -1) == LUA_TFUNCTION) {
+                lua_pop(L, 1);
+                g_lua_pushcclosure(L, &c_hook_return_false, 0);
+                g_lua_setfield(L, spIdx, "InForbiddenSkinListAndHide");
+                g_lua_pushboolean(L, 1);
+                g_lua_setfield(L, spIdx, "__al_fix_skinPreview");
+                LOGI("REQ-8: Hooked _G.ShipSkinProxy.InForbiddenSkinListAndHide for skin preview (Clean Edition)");
+            } else {
+                lua_pop(L, 1);
+            }
+        } else {
+            lua_pop(L, 1);
+        }
+    }
+    g_lua_settop(L, top);
+}
+
 static int c_hook_getLoginConfig(void *L) {
     int nargs = g_lua_gettop(L);
     run_protected(L, &c_apply_random_range, "REQ-3");
@@ -1523,6 +1581,9 @@ static void install_lua_hooks(void *L) {
 
     // _G.ProposeUI.{showPainting, ringOn} for ProposeHand_101 ribbon visibility lifecycle
     ensure_proposeui_hooks(L);
+
+    // _G.ShipSkinProxy.InForbiddenSkinListAndHide for skin preview (Clean Edition only)
+    ensure_skin_preview_hook(L);
 
     g_hooks_installed_lua = true;
     g_lua_settop(L, top);

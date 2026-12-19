@@ -155,7 +155,17 @@ public final class GameDataManager {
         return count;
     }
 
-    public int stageZipOverlay(File overlayZip, File stageDir) throws Exception {
+    public boolean stageBuiltInLocalization(File outLocFile) {
+        try (InputStream in = ctx.getAssets().open("localization.txt");
+             OutputStream out = new FileOutputStream(outLocFile)) {
+            IoUtils.copyStream(in, out, new byte[4096]);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public int stageZipOverlay(File overlayZip, File stageDir, File outLocFile) throws Exception {
         int count = 0;
         byte[] buf = new byte[128 * 1024];
         try (ZipFile zf = new ZipFile(overlayZip)) {
@@ -165,6 +175,13 @@ public final class GameDataManager {
                 if (e.isDirectory()) continue;
                 String name = e.getName();
                 if (name.equals("overlay_manifest.txt") || name.contains("..")) continue;
+                if ((name.equals("localization.txt") || name.endsWith("/localization.txt")) && outLocFile != null) {
+                    try (InputStream in = zf.getInputStream(e);
+                         OutputStream out = new FileOutputStream(outLocFile)) {
+                        IoUtils.copyStream(in, out, buf);
+                    }
+                    continue;
+                }
                 if (name.startsWith("AssetBundles/")) name = name.substring("AssetBundles/".length());
                 if (name.isEmpty()) continue;
                 File outF = new File(stageDir, name);

@@ -76,11 +76,14 @@ def main():
         manifest_lines.append(rel)
 
     (assets_dir / "overlay_manifest.txt").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+    loc_src = OVERLAY_SRC.parent / "localization.txt"
+    if loc_src.exists():
+        shutil.copy2(loc_src, assets_dir / "localization.txt")
     signing_dst = assets_dir / "signing"
     signing_dst.mkdir(parents=True, exist_ok=True)
     shutil.copy2(DEBUG_PK8, signing_dst / "debug_key.pk8")
     shutil.copy2(DEBUG_DER, signing_dst / "debug_cert.der")
-    print(f"Staged {len(manifest_lines)} built-in overlay files + debug_key.pk8/debug_cert.der.")
+    print(f"Staged {len(manifest_lines)} built-in overlay files + localization.txt + debug_key.pk8/debug_cert.der.")
 
     # 2. Copy AndroidManifest.xml and Java sources to pure-ASCII dir
     manifest_ascii = BUILD_DIR / "AndroidManifest.xml"

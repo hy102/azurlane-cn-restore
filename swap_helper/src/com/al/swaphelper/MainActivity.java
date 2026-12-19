@@ -43,7 +43,7 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.0.3";
+    private static final String APP_VERSION = "2.0.4";
     private static final String PREFS_NAME = "al_swap_helper_prefs";
     private static final String KEY_MIRROR = "custom_mirror";
     private static final String KEY_JMBQ_UNLOCKED = "jmbq_unlocked";
@@ -915,20 +915,30 @@ public class MainActivity extends Activity {
 
                 File extCache = getExternalCacheDir() != null ? getExternalCacheDir() : getCacheDir();
                 File stageDir = new File(extCache, "overlay_stage");
+                File stageLoc = new File(extCache, "localization_stage.txt");
                 IoUtils.deleteRecursive(stageDir);
+                if (stageLoc.exists()) stageLoc.delete();
                 stageDir.mkdirs();
 
                 int stagedCount;
+                boolean hasStagedLoc = false;
                 if (customOverlayTreeUri != null) {
                     stagedCount = dataMgr.stageCustomOverlayTree(customOverlayTreeUri, stageDir);
+                    File customLoc = new File(stageDir, "localization.txt");
+                    if (customLoc.exists()) {
+                        hasStagedLoc = customLoc.renameTo(stageLoc);
+                    }
                     appendLog("已从自定义文件夹读取 " + stagedCount + " 个差异文件。");
                 } else if (selectedRemotePack != null && selectedRemotePack.overlayAsset != null) {
                     appendLog("正在准备仓库差异包 " + selectedRemotePack.tag + " ...");
                     File ovZip = repoMgr.ensureAssetDownloaded(selectedRemotePack.tag, "overlay.zip", selectedRemotePack.overlayAsset, (d, t, st) -> {});
-                    stagedCount = dataMgr.stageZipOverlay(ovZip, stageDir);
+                    stagedCount = dataMgr.stageZipOverlay(ovZip, stageDir, stageLoc);
+                    hasStagedLoc = stageLoc.exists() && stageLoc.length() > 0;
+                    if (!hasStagedLoc) hasStagedLoc = dataMgr.stageBuiltInLocalization(stageLoc);
                     appendLog("已从仓库差异包 " + selectedRemotePack.tag + " 解压 " + stagedCount + " 个文件。");
                 } else {
                     stagedCount = dataMgr.stageBuiltInOverlay(stageDir);
+                    hasStagedLoc = dataMgr.stageBuiltInLocalization(stageLoc);
                     appendLog("已准备离线内置差异包（" + stagedCount + " 个文件）。");
                 }
 
@@ -957,6 +967,9 @@ public class MainActivity extends Activity {
                     StringBuilder cmd = new StringBuilder();
                     cmd.append("mkdir -p ").append(IoUtils.shQuote(destAbPath)).append(" && ");
                     cmd.append("cp -af ").append(IoUtils.shQuote(stageDir.getAbsolutePath() + "/.")).append(" ").append(IoUtils.shQuote(destAbPath + "/"));
+                    if (hasStagedLoc) {
+                        cmd.append(" && cp -f ").append(IoUtils.shQuote(stageLoc.getAbsolutePath())).append(" ").append(IoUtils.shQuote(targetPath + "/files/localization.txt"));
+                    }
                     if (shell.hasRoot() || shell.isShizukuRoot()) {
                         int uid = dataMgr.getTargetAppUid();
                         if (uid > 0) {
@@ -972,13 +985,20 @@ public class MainActivity extends Activity {
                         appendLog("写入差异文件失败：" + out);
                         return;
                     }
-                    appendLog("已通过 " + (shell.hasRoot() ? "Root" : "Shizuku") + " 写入 " + stagedCount + " 个差异文件！");
+                    appendLog("已通过 " + (shell.hasRoot() ? "Root" : "Shizuku") + " 写入 " + stagedCount + " 个差异文件" + (hasStagedLoc ? "并自动写入 files/localization.txt（已开启反和谐）" : "") + "！");
                 } else {
                     int copied = IoUtils.copyDirectory(stageDir, new File(destAbPath), null);
-                    appendLog("已写入 " + copied + " 个差异文件至游戏目录。");
+                    if (hasStagedLoc) {
+                        try (InputStream in = new java.io.FileInputStream(stageLoc);
+                             OutputStream out = new FileOutputStream(new File(targetPath + "/files/localization.txt"))) {
+                            IoUtils.copyStream(in, out, new byte[4096]);
+                        }
+                    }
+                    appendLog("已写入 " + copied + " 个差异文件至游戏目录" + (hasStagedLoc ? "并自动开启反和谐（localization.txt）" : "") + "。");
                 }
 
                 IoUtils.deleteRecursive(stageDir);
+                if (stageLoc.exists()) stageLoc.delete();
                 appendLog(dataMgr.verifyRestoredSummary(targetPath));
                 appendLog("全部完成！现在可以直接启动游戏。");
                 runOnUiThread(() -> Toast.makeText(this, "替换完成，可直接启动游戏！", Toast.LENGTH_LONG).show());

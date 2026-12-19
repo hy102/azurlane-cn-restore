@@ -45,8 +45,11 @@ def build_overlay_zip(out_zip: Path) -> tuple[Path, int]:
                 continue
             zout.write(f, arcname=f"AssetBundles/{rel}")
             manifest.append(rel)
+        loc_file = OVERLAY_AB_DIR.parent / "localization.txt"
+        if loc_file.exists():
+            zout.write(loc_file, arcname="localization.txt")
         zout.writestr("overlay_manifest.txt", "\n".join(manifest) + "\n")
-    print(f"Built overlay.zip -> {out_zip} ({out_zip.stat().st_size:,} B, {len(manifest)} files)")
+    print(f"Built overlay.zip -> {out_zip} ({out_zip.stat().st_size:,} B, {len(manifest)} AssetBundles + localization.txt)")
     return out_zip, len(manifest)
 
 

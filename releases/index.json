@@ -65,14 +65,14 @@
     }
   ],
   "helper": {
-    "version": "2.0.3",
-    "version_code": 7,
+    "version": "2.0.4",
+    "version_code": 8,
     "date": "2026-12-19",
-    "notes": "新增 Android 14–16 未 Root Shizuku 防呆保护：禁止在游戏首次启动前预先创建 shell 属主 AssetBundles 目录导致下载报 Permission denied；诊断报告与修复工具自动识别并清理异常 shell 属主目录",
+    "notes": "支持写入差异文件时自动同步 files/localization.txt 开启反和谐；内置最新誓约之戒/双戒礼盒图标（共 16 个资源文件 + localization.txt）",
     "apk": {
-      "size": 26248940,
-      "sha256": "0fa08b0860ba66544d55ea4609e003a435a1357898859a92f83f268dcf842601",
-      "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/v2.0.3/AzurLane_CN_SwapHelper_v2.0.3.apk"
+      "size": 26294215,
+      "sha256": "2e029ea4df062f2c6a41e24c0fe96c1993e7085ef41fa9c8eaf5b32a33ef0085",
+      "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/v2.0.4/AzurLane_CN_SwapHelper_v2.0.4.apk"
     }
   }
 }
