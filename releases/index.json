@@ -1,8 +1,28 @@
 {
   "schema": 1,
   "repo": "hy102/azurlane-cn-restore",
-  "latest": "overlay-9.8.3-r1",
+  "latest": "overlay-9.8.3-r2",
   "packs": [
+    {
+      "tag": "overlay-9.8.3-r2",
+      "game_version": "9.8.3",
+      "date": "2026-12-19",
+      "notes": "兼容 ALAS 自动重启登录：保留登录页右下角 CRIWARE 图标（仍隐藏底部黑条、四排文字、适龄提示与备案按钮）；含动态清单自愈、通用动态反和谐与全部功能还原",
+      "min_helper": "2.0.0",
+      "overlay_count": 14,
+      "assets": {
+        "overlay.zip": {
+          "size": 25520041,
+          "sha256": "b3959ea2f5b29503f10ed870e8fff4688fb91e8f7989367d94cfc5d6d01b459e",
+          "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/overlay-9.8.3-r2/overlay.zip"
+        },
+        "patch.zip": {
+          "size": 28870579,
+          "sha256": "0182d552027c249528d2239a3466f9ebe7a061528c6cc4e7268bb5a335d8b2aa",
+          "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/overlay-9.8.3-r2/patch.zip"
+        }
+      }
+    },
     {
       "tag": "overlay-9.8.3-r1",
       "game_version": "9.8.3",
