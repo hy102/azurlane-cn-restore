@@ -43,7 +43,7 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.0.1";
+    private static final String APP_VERSION = "2.0.2";
     private static final String PREFS_NAME = "al_swap_helper_prefs";
     private static final String KEY_MIRROR = "custom_mirror";
     private static final String KEY_JMBQ_UNLOCKED = "jmbq_unlocked";

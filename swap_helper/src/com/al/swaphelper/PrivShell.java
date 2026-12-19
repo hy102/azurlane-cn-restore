@@ -120,15 +120,26 @@ public final class PrivShell {
                     } catch (Exception ignored) {}
                 });
                 reader.start();
-                if (!p.waitFor(timeoutSec, TimeUnit.SECONDS)) {
-                    p.destroyForcibly();
+                // ShizukuRemoteProcess overrides waitFor() but NOT waitFor(long, TimeUnit)
+                // (calling Process.waitFor(long, TimeUnit) invokes exitValue() which throws
+                // IllegalStateException("process hasn't exited") on Shizuku 13.1.5).
+                Thread waiter = new Thread(() -> {
+                    try { proc.waitFor(); } catch (Throwable ignored) {}
+                });
+                waiter.start();
+                waiter.join(timeoutSec * 1000L);
+                if (waiter.isAlive()) {
+                    proc.destroy();
+                    waiter.interrupt();
                     sb.append("TIMEOUT\n");
                 }
                 reader.join(2000);
             }
         } catch (Throwable e) {
             sb.append("SHIZUKU_ERR: ").append(e.getMessage());
-            if (p != null) p.destroyForcibly();
+            if (p != null) {
+                try { p.destroy(); } catch (Throwable ignored) {}
+            }
         }
         return sb.toString();
     }

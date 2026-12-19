@@ -920,11 +920,11 @@ static void hide_login_bottom_nodes(void *L, int selfIdx) {
     }
     int setActiveIdx = g_lua_gettop(L);
 
+    // Keep adapt/criware visible so ALAS LOGIN_CHECK template matching works on restart
     static constexpr const char *kHidePaths[] = {
         "background/info",
         "adapt/age",
         "adapt/filingBtn",
-        "adapt/criware",
     };
 
     int hiddenCount = 0;
@@ -946,7 +946,7 @@ static void hide_login_bottom_nodes(void *L, int selfIdx) {
         g_lua_settop(L, setActiveIdx);
     }
 
-    LOGI("LoginUI cleanup: hidden %d/%zu bottom overlay nodes (info/age/filingBtn/criware)",
+    LOGI("LoginUI cleanup: hidden %d/%zu bottom overlay nodes (info/age/filingBtn; criware kept for ALAS)",
          hiddenCount, sizeof(kHidePaths) / sizeof(kHidePaths[0]));
 
     // Subtle semi-transparency for functional dark-background buttons so they barely obstruct login art
