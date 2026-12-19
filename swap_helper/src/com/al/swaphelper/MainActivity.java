@@ -43,7 +43,7 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.0.4";
+    private static final String APP_VERSION = "2.0.5";
     private static final String PREFS_NAME = "al_swap_helper_prefs";
     private static final String KEY_MIRROR = "custom_mirror";
     private static final String KEY_JMBQ_UNLOCKED = "jmbq_unlocked";
@@ -965,10 +965,12 @@ public class MainActivity extends Activity {
                 }
                 if (shell.hasPrivShell()) {
                     StringBuilder cmd = new StringBuilder();
-                    cmd.append("mkdir -p ").append(IoUtils.shQuote(destAbPath)).append(" && ");
-                    cmd.append("cp -af ").append(IoUtils.shQuote(stageDir.getAbsolutePath() + "/.")).append(" ").append(IoUtils.shQuote(destAbPath + "/"));
+                    String qDestAb = IoUtils.shQuote(destAbPath);
+                    String qLoc = IoUtils.shQuote(targetPath + "/files/localization.txt");
+                    cmd.append("mkdir -p ").append(qDestAb).append(" && ");
+                    cmd.append("cp -rf ").append(IoUtils.shQuote(stageDir.getAbsolutePath() + "/.")).append(" ").append(IoUtils.shQuote(destAbPath + "/"));
                     if (hasStagedLoc) {
-                        cmd.append(" && cp -f ").append(IoUtils.shQuote(stageLoc.getAbsolutePath())).append(" ").append(IoUtils.shQuote(targetPath + "/files/localization.txt"));
+                        cmd.append(" && cp -f ").append(IoUtils.shQuote(stageLoc.getAbsolutePath())).append(" ").append(qLoc);
                     }
                     if (shell.hasRoot() || shell.isShizukuRoot()) {
                         int uid = dataMgr.getTargetAppUid();
@@ -977,6 +979,15 @@ public class MainActivity extends Activity {
                             cmd.append(" && chown -R ").append(uid).append(":").append(detectedGid).append(" ").append(qt);
                             cmd.append(" && chmod -R u+rwX,g+rwX ").append(qt);
                             cmd.append(" && (command -v restorecon >/dev/null 2>&1 && restorecon -RF ").append(qt).append(" || true)");
+                        }
+                    } else {
+                        // Android 14-16 non-Root Shizuku (uid=2000): newly created files are owned by shell:ext_data_rw 0660,
+                        // which the game UID (not in ext_data_rw) cannot open (EACCES -> Unity "Unable to open archive file").
+                        // Grant world read/write on shell-owned files/dirs so the game can always open newly added bundles.
+                        cmd.append(" && (find ").append(qDestAb).append(" -user 2000 -type d -exec chmod 777 {} + 2>/dev/null || true)");
+                        cmd.append(" && (find ").append(qDestAb).append(" -user 2000 -type f -exec chmod 666 {} + 2>/dev/null || true)");
+                        if (hasStagedLoc) {
+                            cmd.append(" && (chmod 666 ").append(qLoc).append(" 2>/dev/null || true)");
                         }
                     }
                     cmd.append(" && echo OK || echo FAIL");
@@ -1030,11 +1041,17 @@ public class MainActivity extends Activity {
                 }
                 if (!shell.hasRoot() && !shell.isShizukuRoot() && shell.isShizukuGranted()) {
                     String abPath = targetPath + "/files/AssetBundles";
-                    String abUid = shell.runPrivCmd("stat -c '%u' " + IoUtils.shQuote(abPath) + " 2>/dev/null", 10).trim();
+                    String qAb = IoUtils.shQuote(abPath);
+                    String abUid = shell.runPrivCmd("stat -c '%u' " + qAb + " 2>/dev/null", 10).trim();
                     if ("2000".equals(abUid) && !shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
                         appendLog("检测到未下载主数据的 shell(2000) 属主 AssetBundles 目录，正在清理以便游戏以自身权限重建...");
-                        shell.runPrivCmd("rm -rf " + IoUtils.shQuote(abPath), 20);
+                        shell.runPrivCmd("rm -rf " + qAb, 20);
                         appendLog("已清理异常 AssetBundles 目录！请先点击「启动游戏」让游戏自行创建目录并下载资源，下载完成后再写入差异文件。");
+                    } else if (shell.pathIsDir(abPath)) {
+                        shell.runPrivCmd("(find " + qAb + " -user 2000 -type d -exec chmod 777 {} + 2>/dev/null || true) && " +
+                                "(find " + qAb + " -user 2000 -type f -exec chmod 666 {} + 2>/dev/null || true) && " +
+                                "(chmod 666 " + IoUtils.shQuote(targetPath + "/files/localization.txt") + " 2>/dev/null || true)", 30);
+                        appendLog("已为 Shizuku(shell) 写入的差异文件补全可读权限（0666），避免 Android 14–16 下出现白块或加载失败。");
                     }
                 }
                 dataMgr.fixOwnershipIfRoot(targetPath, this::appendLog);
