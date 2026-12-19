@@ -294,6 +294,10 @@ public final class GameDataManager {
             if (!shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
                 issues.add("files/hashes.csv 缺失或为空（游戏会触发 17GB 完整下载）！");
             }
+            String abUid = shell.runPrivCmd("stat -c '%u' " + IoUtils.shQuote(targetPath + "/files/AssetBundles") + " 2>/dev/null", 10).trim();
+            if ("2000".equals(abUid)) {
+                issues.add("files/AssetBundles 目录属主为 shell(2000)，Android 14–16 下游戏会报 Permission denied 无法下载资源！请点「修复目录属主/嵌套」并先启动一次游戏。");
+            }
             r.append("关键 AssetBundles:\n")
              .append(shell.runPrivCmd("ls -la " + IoUtils.shQuote(targetPath + "/files/AssetBundles/dependencies") + "* " + IoUtils.shQuote(targetPath + "/files/AssetBundles/clutter/logo") + " 2>&1", 10).trim())
              .append("\n");

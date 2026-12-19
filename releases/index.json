@@ -45,14 +45,14 @@
     }
   ],
   "helper": {
-    "version": "2.0.2",
-    "version_code": 6,
+    "version": "2.0.3",
+    "version_code": 7,
     "date": "2026-12-19",
-    "notes": "修复未 Root 仅用 Shizuku 报 process hasn't exited 的问题；新增换包助手检测仓库自动更新与 SHA-256 校验安装功能",
+    "notes": "新增 Android 14–16 未 Root Shizuku 防呆保护：禁止在游戏首次启动前预先创建 shell 属主 AssetBundles 目录导致下载报 Permission denied；诊断报告与修复工具自动识别并清理异常 shell 属主目录",
     "apk": {
       "size": 26248940,
-      "sha256": "6ad61e2bfac043cc0bd77bd5580efb0cf8b14240d29f0df63da1a036bba2ba26",
-      "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/v2.0.2/AzurLane_CN_SwapHelper_v2.0.2.apk"
+      "sha256": "0fa08b0860ba66544d55ea4609e003a435a1357898859a92f83f268dcf842601",
+      "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/v2.0.3/AzurLane_CN_SwapHelper_v2.0.3.apk"
     }
   }
 }

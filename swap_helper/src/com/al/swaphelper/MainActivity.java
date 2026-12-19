@@ -43,7 +43,7 @@ import rikka.shizuku.Shizuku;
 
 public class MainActivity extends Activity {
 
-    private static final String APP_VERSION = "2.0.2";
+    private static final String APP_VERSION = "2.0.3";
     private static final String PREFS_NAME = "al_swap_helper_prefs";
     private static final String KEY_MIRROR = "custom_mirror";
     private static final String KEY_JMBQ_UNLOCKED = "jmbq_unlocked";
@@ -938,6 +938,21 @@ public class MainActivity extends Activity {
                 }
 
                 String destAbPath = targetPath + "/files/AssetBundles";
+                // Guard: on non-Root Shizuku (uid=2000), creating AssetBundles before the game does
+                // makes AssetBundles owned by shell:ext_data_rw (0770), causing Android 14-16 EACCES on download!
+                if (shell.isShizukuGranted() && !shell.hasRoot() && !shell.isShizukuRoot()) {
+                    if (!shell.pathIsDir(destAbPath)) {
+                        appendLog("【安全拦截】检测到游戏尚未创建 AssetBundles 目录！未 Root 设备若由 Shizuku 预先创建会导致目录属主为 shell，游戏将无权下载资源。请先点击「启动游戏」让游戏自行创建目录并开始下载，再返回写入差异文件！");
+                        runOnUiThread(() -> Toast.makeText(this, "请先启动一次游戏创建目录，再写入差异文件！", Toast.LENGTH_LONG).show());
+                        return;
+                    }
+                    String abUid = shell.runPrivCmd("stat -c '%u' " + IoUtils.shQuote(destAbPath) + " 2>/dev/null", 10).trim();
+                    if ("2000".equals(abUid)) {
+                        appendLog("【安全拦截】检测到 files/AssetBundles 属主为 shell(2000)，Android 14–16 下游戏无权写入下载！请先点击「修复目录属主/嵌套」清理异常目录并启动一次游戏。");
+                        runOnUiThread(() -> Toast.makeText(this, "AssetBundles 属主异常(shell)，请先点「修复目录属主/嵌套」", Toast.LENGTH_LONG).show());
+                        return;
+                    }
+                }
                 if (shell.hasPrivShell()) {
                     StringBuilder cmd = new StringBuilder();
                     cmd.append("mkdir -p ").append(IoUtils.shQuote(destAbPath)).append(" && ");
@@ -992,6 +1007,15 @@ public class MainActivity extends Activity {
                 if (shell.pathIsDir(bakPath) && !shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
                     appendLog("检测到未迁回的备份目录，正在迁回...");
                     shell.runPrivCmd("rm -rf " + IoUtils.shQuote(targetPath) + " && mv " + IoUtils.shQuote(bakPath) + " " + IoUtils.shQuote(targetPath), 30);
+                }
+                if (!shell.hasRoot() && !shell.isShizukuRoot() && shell.isShizukuGranted()) {
+                    String abPath = targetPath + "/files/AssetBundles";
+                    String abUid = shell.runPrivCmd("stat -c '%u' " + IoUtils.shQuote(abPath) + " 2>/dev/null", 10).trim();
+                    if ("2000".equals(abUid) && !shell.pathIsFileNonEmpty(targetPath + "/files/hashes.csv")) {
+                        appendLog("检测到未下载主数据的 shell(2000) 属主 AssetBundles 目录，正在清理以便游戏以自身权限重建...");
+                        shell.runPrivCmd("rm -rf " + IoUtils.shQuote(abPath), 20);
+                        appendLog("已清理异常 AssetBundles 目录！请先点击「启动游戏」让游戏自行创建目录并下载资源，下载完成后再写入差异文件。");
+                    }
                 }
                 dataMgr.fixOwnershipIfRoot(targetPath, this::appendLog);
                 appendLog(dataMgr.verifyRestoredSummary(targetPath));
