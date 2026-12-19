@@ -1,8 +1,28 @@
 {
   "schema": 1,
   "repo": "hy102/azurlane-cn-restore",
-  "latest": "overlay-9.8.3-r3",
+  "latest": "overlay-9.8.3-r4",
   "packs": [
+    {
+      "tag": "overlay-9.8.3-r4",
+      "game_version": "9.8.3",
+      "date": "2026-12-19",
+      "notes": "修复誓约之戒（props/ring）与双戒礼盒（chargeicon/ringbox）图标裁切留白问题：改用日服原生完整 Sprite 网格与无损贴图（完整铺满图框）；保留全部功能还原、皮肤预览、localization.txt 自动反和谐与 ALAS 兼容",
+      "min_helper": "2.0.0",
+      "overlay_count": 16,
+      "assets": {
+        "overlay.zip": {
+          "size": 25542451,
+          "sha256": "bec9870078bdf2885e9d36e1cfd3cf1ef38897317be9eac743abd51f3330b498",
+          "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/overlay-9.8.3-r4/overlay.zip"
+        },
+        "patch.zip": {
+          "size": 28871956,
+          "sha256": "b3ff43fdfb15394758a276d3cf0f0f31bdedb47e3e073a2bd012aca8761f3214",
+          "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/overlay-9.8.3-r4/patch.zip"
+        }
+      }
+    },
     {
       "tag": "overlay-9.8.3-r3",
       "game_version": "9.8.3",
