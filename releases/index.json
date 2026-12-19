@@ -65,14 +65,14 @@
     }
   ],
   "helper": {
-    "version": "2.0.4",
-    "version_code": 8,
+    "version": "2.0.5",
+    "version_code": 9,
     "date": "2026-12-19",
-    "notes": "支持写入差异文件时自动同步 files/localization.txt 开启反和谐；内置最新誓约之戒/双戒礼盒图标（共 16 个资源文件 + localization.txt）",
+    "notes": "修复 Android 14–16 未 Root Shizuku 写入新增差异文件（如 props/ring、chargeicon/ringbox、newloading 等）时因权限 0660 导致游戏无法读取（永恒礼盒白块）的问题：写入时改用 cp -rf 并自动为 shell 属主文件补齐 0666 权限，「修复目录属主/嵌套」同步支持一键修复历史遗留权限",
     "apk": {
       "size": 26294215,
-      "sha256": "2e029ea4df062f2c6a41e24c0fe96c1993e7085ef41fa9c8eaf5b32a33ef0085",
-      "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/v2.0.4/AzurLane_CN_SwapHelper_v2.0.4.apk"
+      "sha256": "15023360359f22742f2d175233c68719447cc7d989fc58f33769451f3e170b5d",
+      "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/v2.0.5/AzurLane_CN_SwapHelper_v2.0.5.apk"
     }
   }
 }
