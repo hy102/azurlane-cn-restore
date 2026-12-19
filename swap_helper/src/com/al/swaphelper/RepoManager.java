@@ -67,6 +67,31 @@ public final class RepoManager {
         }
     }
 
+    public static final class HelperReleaseInfo {
+        public final String version;
+        public final int versionCode;
+        public final String date;
+        public final String notes;
+        public final AssetMeta apk;
+
+        public HelperReleaseInfo(String version, int versionCode, String date, String notes, AssetMeta apk) {
+            this.version = version;
+            this.versionCode = versionCode;
+            this.date = date;
+            this.notes = notes;
+            this.apk = apk;
+        }
+    }
+
+    public static final class IndexResult {
+        public final List<PackInfo> packs;
+        public final HelperReleaseInfo helper;
+        public IndexResult(List<PackInfo> packs, HelperReleaseInfo helper) {
+            this.packs = packs;
+            this.helper = helper;
+        }
+    }
+
     private final Context ctx;
     private volatile String customMirrorPrefix = "";
 
@@ -97,7 +122,7 @@ public final class RepoManager {
         return list;
     }
 
-    public List<PackInfo> fetchIndex() throws Exception {
+    public IndexResult fetchIndex() throws Exception {
         Exception lastErr = null;
         String jsonStr = null;
         for (String u : buildCandidateUrls(INDEX_URL)) {
@@ -131,7 +156,27 @@ public final class RepoManager {
                 ));
             }
         }
-        return out;
+        HelperReleaseInfo helperInfo = null;
+        JSONObject ho = root.optJSONObject("helper");
+        if (ho != null) {
+            AssetMeta apkMeta = parseAsset(ho.optJSONObject("apk"));
+            if (apkMeta != null) {
+                helperInfo = new HelperReleaseInfo(
+                        ho.optString("version", ""),
+                        ho.optInt("version_code", 0),
+                        ho.optString("date", ""),
+                        ho.optString("notes", ""),
+                        apkMeta
+                );
+            }
+        }
+        return new IndexResult(out, helperInfo);
+    }
+
+    public File ensureHelperApkDownloaded(HelperReleaseInfo info, ProgressListener cb) throws Exception {
+        if (info == null || info.apk == null) throw new IllegalArgumentException("助手更新信息缺失");
+        String fname = "SwapHelper_v" + info.version + ".apk";
+        return ensureAssetDownloaded("helper_updates", fname, info.apk, cb);
     }
 
     private static AssetMeta parseAsset(JSONObject o) {

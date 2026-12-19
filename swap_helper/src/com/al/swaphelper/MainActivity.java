@@ -91,6 +91,8 @@ public class MainActivity extends Activity {
     // Overlay / Patch state
     private final List<RepoManager.PackInfo> remotePacks = new ArrayList<>();
     private RepoManager.PackInfo selectedRemotePack = null;
+    private RepoManager.HelperReleaseInfo latestHelperRelease = null;
+    private boolean updatePromptShown = false;
     private Uri customOverlayTreeUri = null;
     private String customOverlayLabel = null;
     private int builtInOverlayCount = 14;
@@ -400,12 +402,21 @@ public class MainActivity extends Activity {
     // -------------------------------------------------------------------------
     // Remote repo index & mirror config
     // -------------------------------------------------------------------------
+    private int getSelfVersionCode() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
     private void fetchRemoteIndexAsync(boolean silent) {
         if (!silent && busy) return;
         executor.execute(() -> {
             try {
-                if (!silent) appendLog("正在从公开仓库拉取差异/补丁版本索引...");
-                List<RepoManager.PackInfo> list = repoMgr.fetchIndex();
+                if (!silent) appendLog("正在从公开仓库拉取差异/补丁与助手版本索引...");
+                RepoManager.IndexResult res = repoMgr.fetchIndex();
+                List<RepoManager.PackInfo> list = res.packs;
                 synchronized (remotePacks) {
                     remotePacks.clear();
                     remotePacks.addAll(list);
@@ -413,10 +424,69 @@ public class MainActivity extends Activity {
                         selectedRemotePack = list.get(0);
                     }
                 }
+                latestHelperRelease = res.helper;
                 runOnUiThread(this::updateOverlaySourceText);
-                appendLog("仓库索引同步成功：共 " + list.size() + " 个版本，最新为 " + (list.isEmpty() ? "无" : list.get(0).tag));
+                appendLog("仓库索引同步成功：共 " + list.size() + " 个补丁版本，最新为 " + (list.isEmpty() ? "无" : list.get(0).tag));
+
+                if (res.helper != null && res.helper.versionCode > getSelfVersionCode()) {
+                    appendLog("发现换包助手新版本 v" + res.helper.version + "（当前 v" + APP_VERSION + "）！");
+                    if (!silent || !updatePromptShown) {
+                        updatePromptShown = true;
+                        runOnUiThread(() -> showHelperUpdateDialog(res.helper));
+                    }
+                } else if (!silent && res.helper != null) {
+                    appendLog("当前换包助手已是最新版本（v" + APP_VERSION + "）。");
+                }
             } catch (Exception e) {
                 if (!silent) appendLog("拉取仓库索引失败：" + e.getMessage());
+            }
+        });
+    }
+
+    private void showHelperUpdateDialog(final RepoManager.HelperReleaseInfo info) {
+        String msg = "当前版本：v" + APP_VERSION + "\n"
+                + "最新版本：v" + info.version + " (" + info.date + ")\n"
+                + "安装包大小：" + (info.apk.size > 0 ? IoUtils.formatBytes(info.apk.size) : "未知") + "\n\n"
+                + "更新内容：\n" + info.notes + "\n\n"
+                + "是否立即下载并更新换包助手？";
+        new AlertDialog.Builder(this)
+                .setTitle("发现换包助手新版本 v" + info.version)
+                .setMessage(msg)
+                .setPositiveButton("立即更新", (d, w) -> runHelperSelfUpdate(info))
+                .setNegativeButton("稍后再说", null)
+                .show();
+    }
+
+    private void runHelperSelfUpdate(final RepoManager.HelperReleaseInfo info) {
+        if (busy) return;
+        if (Build.VERSION.SDK_INT >= 26 && !shell.hasPrivShell() && !getPackageManager().canRequestPackageInstalls()) {
+            appendLog("自动更新需要「安装未知应用」权限，请先授权后再重试。");
+            requestAllPermissions();
+            return;
+        }
+        setBusy(true);
+        executor.execute(() -> {
+            try {
+                appendLog("开始下载换包助手 v" + info.version + " ...");
+                updateRepackProgress(5, "正在下载换包助手 v" + info.version + " ...");
+                File apkFile = repoMgr.ensureHelperApkDownloaded(info, (done, tot, st) -> {
+                    int pct = (tot > 0) ? (int) (5 + (done * 85L) / tot) : 50;
+                    updateRepackProgress(pct, "助手更新 · " + st);
+                });
+                updateRepackProgress(95, "校验通过，正在安装换包助手 v" + info.version + " ...");
+                appendLog("换包助手 v" + info.version + " 下载并 SHA-256 校验通过，正在启动安装...");
+                ApkInstaller.installApkFile(MainActivity.this, shell, apkFile, new ApkInstaller.InstallCallback() {
+                    @Override public void onLog(String msg) { appendLog(msg); }
+                    @Override public void onDone(boolean success, String message) {
+                        appendLog(message);
+                        updateRepackProgress(success ? 100 : 0, success ? "助手更新完成！" : "助手更新未完成");
+                        setBusy(false);
+                    }
+                });
+            } catch (Exception e) {
+                appendLog("助手自动更新失败：" + e.getMessage());
+                updateRepackProgress(0, "助手更新失败：" + e.getMessage());
+                setBusy(false);
             }
         });
     }

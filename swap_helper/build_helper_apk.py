@@ -168,7 +168,7 @@ def main():
 
     OUT_APK.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(signed_apks[0], OUT_APK)
-    print(f"SUCCESS! Signed helper APK v2.0.0 -> {OUT_APK} ({OUT_APK.stat().st_size:,} B)")
+    print(f"SUCCESS! Signed helper APK -> {OUT_APK} ({OUT_APK.stat().st_size:,} B)")
 
 
 if __name__ == "__main__":
