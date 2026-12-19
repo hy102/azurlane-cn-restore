@@ -1,8 +1,28 @@
 {
   "schema": 1,
   "repo": "hy102/azurlane-cn-restore",
-  "latest": "overlay-9.8.3-r2",
+  "latest": "overlay-9.8.3-r3",
   "packs": [
+    {
+      "tag": "overlay-9.8.3-r3",
+      "game_version": "9.8.3",
+      "date": "2026-12-19",
+      "notes": "新增仓库/商店誓约之戒与双戒礼盒原版图标还原（props/ring、chargeicon/ringbox）、角色养成界面下架皮肤预览（仅功能还原版生效，开启 JMBQ 时自动避让）、内置 localization.txt 自动开启反和谐；保留 CRIWARE 图标兼容 ALAS",
+      "min_helper": "2.0.0",
+      "overlay_count": 16,
+      "assets": {
+        "overlay.zip": {
+          "size": 25562179,
+          "sha256": "9c754b3a13e77a9129fc04de15ada76923df6b5d32e34e15bd69a120b25a64a1",
+          "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/overlay-9.8.3-r3/overlay.zip"
+        },
+        "patch.zip": {
+          "size": 28871956,
+          "sha256": "e9ad5babfe9e0b117141568fffc706297a617b93ebc33b008d89833e951497c7",
+          "url": "https://github.com/hy102/azurlane-cn-restore/releases/download/overlay-9.8.3-r3/patch.zip"
+        }
+      }
+    },
     {
       "tag": "overlay-9.8.3-r2",
       "game_version": "9.8.3",
