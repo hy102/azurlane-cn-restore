@@ -24,7 +24,7 @@
 | **REQ-5** | **反和谐 LoadingBG 通用动态映射修复** | 检测到反和谐生效（`not HXSet.isHx()`）时，除 21 张既有 `loadingbg/*` 外，自动动态探测任意新增活动登录图（如 `loadingbg/login_261216` 及后续新图，兼容 `loadingbg_hx/` 与 2/3 参调用）的 `FanHX` 资源，无则安全回退；同时修复开启 `localization.txt = true` 后切图卡顿、无法切换加载图的问题。 |
 | **REQ-6** | **登录页 UI 精简、经典旧版 Logo 与 ALAS 兼容** | 隐藏登录页底部无实际功能的遮挡元素（适龄提示、四排提示文本、备案号）；**保留右下角 `CRIWARE` 标识**以兼容 ALAS 自动重启登录检测（`LOGIN_CHECK`）；将服务器选择栏及右上角功能按钮黑底调为轻度半透明；将左上角 Logo 替换为经典蓝白舰娘剪影旧版 Logo。 |
 | **REQ-7** | **2020 愚人节特殊誓约动画还原与 Bug 修复** | 复用客户端现存原生资源（`ui/proposehand_101`～`105`），还原 2020 年愚人节 85 位普通舰娘原立绘的特殊誓约/回看动画（胸口 + 4 款足部），**仅在每年 4 月 1 日自动生效**；并修复官方 `ProposeUI.lua` 在等待玩家拖动前会提前闪现一次缠丝带动画的原生 Bug，以及对象池复用时的透明度重置问题。 |
-| **REQ-8** | **养成界面皮肤预览、誓约图标还原与自动反和谐** | 1）恢复角色养成界面下架皮肤预览（`ShipSkinProxy.InForbiddenSkinListAndHide`，仅功能还原版生效）；2）还原仓库/背包/商店「永恒礼盒 / 誓约之戒」（`props/ring`）与双戒礼盒（`chargeicon/ringbox`）原版图标（日服原生完整 `Sprite` 网格与无损贴图，完整铺满图框）；3）差异包内置 `localization.txt`，写入时自动同步开启反和谐。 |
+| **REQ-8** | **养成界面皮肤预览、誓约图标还原与自动反和谐** | 1）恢复角色养成界面下架皮肤预览（`ShipSkinProxy.InForbiddenSkinListAndHide`）；2）还原仓库/背包/商店「永恒礼盒 / 誓约之戒」（`props/ring`）与双戒礼盒（`chargeicon/ringbox`）原版图标（日服原生完整 `Sprite` 网格与无损贴图，完整铺满图框）；3）差异包内置 `localization.txt`，写入时自动同步开启反和谐。 |
 
 ---
 
